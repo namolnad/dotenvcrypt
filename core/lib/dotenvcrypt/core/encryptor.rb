@@ -30,13 +30,13 @@ module Dotenvcrypt
         combined = iv + auth_tag + encrypted
 
         # Convert to base64 for readability
-        Base64.strict_encode64(combined)
+        [combined].pack('m0')
       end
 
       # Decrypt file
       def decrypt(encoded_data)
         begin
-          data = Base64.strict_decode64(encoded_data)
+          data = encoded_data.unpack1('m0')
         rescue ArgumentError
           raise InvalidFormatError, "File is not in valid base64 format"
         end
