@@ -19,6 +19,7 @@ opt_parser = OptionParser.new do |opts|
   opts.separator "  encrypt [input_file] [output_file]  Encrypt .env file (default: #{UNENCRYPTED_FILE} to #{ENCRYPTED_FILE})"
   opts.separator "  decrypt [file]                      Decrypt to stdout (default: #{ENCRYPTED_FILE})"
   opts.separator "  edit [file]                         Edit encrypted file (default: #{ENCRYPTED_FILE})"
+  opts.separator "  keygen                              Print a new random key (recommended over a passphrase)"
 
   opts.separator ""
   opts.separator "Options:"
@@ -47,6 +48,12 @@ command = ARGV.shift
 if command.nil?
   puts opt_parser
   exit 1
+end
+
+# keygen creates a key, so it must not look one up (or prompt for one) first.
+if command == 'keygen'
+  Dotenvcrypt::CLI::Commands.keygen
+  exit
 end
 
 # Fetch encryption key

@@ -8,13 +8,12 @@ class EncryptorTest < Minitest::Test
     @encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
   end
 
-  def test_encrypt_returns_base64_string
+  def test_encrypt_returns_v2_marked_base64_string
     data = "SECRET=my-secret-value"
     encrypted = @encryptor.encrypt(data)
 
     assert_kind_of String, encrypted
-    # Should be valid base64
-    assert_match(/\A[A-Za-z0-9+\/]+=*\z/, encrypted)
+    assert_match(%r{\Adotenvcrypt:v2:[A-Za-z0-9+/]+=*\z}, encrypted)
   end
 
   def test_decrypt_returns_original_data

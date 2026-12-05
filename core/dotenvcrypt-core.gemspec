@@ -9,7 +9,7 @@ Gem::Specification.new do |spec|
   spec.email         = ["daniel.loman@gmail.com"]
 
   spec.summary       = "Core encryption/decryption library for dotenvcrypt"
-  spec.description   = "Pure Ruby library for encrypting and decrypting .env files using AES-256-GCM"
+  spec.description   = "Pure Ruby library for encrypting and decrypting .env files using AES-256-GCM with scrypt key derivation"
   spec.homepage      = "https://github.com/namolnad/dotenvcrypt"
   spec.license       = "MIT"
   spec.required_ruby_version = Gem::Requirement.new(">= 2.5.0")
