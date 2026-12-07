@@ -33,11 +33,15 @@ module Dotenvcrypt
 
       # Upper bounds on header-supplied scrypt parameters. The header is used
       # before it can be authenticated, so without a cap a crafted file could
-      # make decrypt allocate unbounded memory.
+      # make decrypt allocate unbounded memory or run for an unbounded time.
       MAX_LOG2_N = 20
       MAX_R = 32
       MAX_P = 16
       MAX_SCRYPT_MEMORY = 1024 * 1024 * 1024
+      # Caps p * r * N, which sets the CPU time, so a crafted header cannot
+      # stall every shell startup either. 16x the default work, and it keeps
+      # log2 N = 20, r = 8, p = 1 legal.
+      MAX_SCRYPT_WORK = 2**23
 
       SALT_SIZE = 16
       IV_SIZE = 12
@@ -212,7 +216,8 @@ module Dotenvcrypt
         log2_n.between?(1, MAX_LOG2_N) &&
           r.between?(1, MAX_R) &&
           p.between?(1, MAX_P) &&
-          128 * r * (2**log2_n) <= MAX_SCRYPT_MEMORY
+          128 * r * (2**log2_n) <= MAX_SCRYPT_MEMORY &&
+          p * r * (2**log2_n) <= MAX_SCRYPT_WORK
       end
 
       def scrypt(salt, params)

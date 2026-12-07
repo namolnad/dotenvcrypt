@@ -78,7 +78,7 @@ class EncryptorFormatTest < Minitest::Test
 
   def test_out_of_range_scrypt_params_rejected_at_construction
     [{ log2_n: 0, r: 8, p: 1 }, { log2_n: 21, r: 8, p: 1 }, { log2_n: 10, r: 0, p: 1 },
-     { log2_n: 10, r: 8, p: 17 }, { log2_n: 10, r: "8", p: 1 }].each do |params|
+     { log2_n: 10, r: 8, p: 17 }, { log2_n: 10, r: "8", p: 1 }, { log2_n: 17, r: 32, p: 8 }].each do |params|
       assert_raises(ArgumentError, params.inspect) { Encryptor.new(@key, scrypt_params: params) }
     end
   end
@@ -151,6 +151,28 @@ class EncryptorFormatTest < Minitest::Test
 
     error = assert_raises(Dotenvcrypt::Core::InvalidFormatError) { @encryptor.decrypt(encode(data)) }
     assert_match(/scrypt parameters out of range/, error.message)
+  end
+
+  # log2 N = 17, r = 32, p = 8: 512 MiB, under the memory cap, but p * r * N
+  # = 2**25 is over the work cap. Deriving with these would take seconds, so
+  # a fast rejection also shows it happens before derivation.
+  def test_v2_kdf_params_over_work_cap_rejected_before_derivation
+    data = decode(@encryptor.encrypt("A=1"))
+    data.setbyte(1, 17)
+    data.setbyte(2, 32)
+    data.setbyte(3, 8)
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    error = assert_raises(Dotenvcrypt::Core::InvalidFormatError) { @encryptor.decrypt(encode(data)) }
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    assert_match(/scrypt parameters out of range/, error.message)
+    assert_operator elapsed, :<, 0.5
+  end
+
+  def test_work_cap_keeps_largest_memory_params_legal
+    assert_operator 1 * 8 * 2**20, :<=, Encryptor::MAX_SCRYPT_WORK
+    Encryptor.new(@key, scrypt_params: { log2_n: 20, r: 8, p: 1 })
   end
 
   def test_v2_invalid_base64_raises_invalid_format_error

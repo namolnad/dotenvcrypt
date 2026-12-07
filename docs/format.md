@@ -47,8 +47,11 @@ wrong key.
 
 Readers must bound the header's KDF parameters before deriving the key,
 because they are read before anything is authenticated. dotenvcrypt rejects
-`log2_n` outside 1..20, `r` outside 1..32, `p` outside 1..16, and any
-combination needing more than 1 GiB (`128 * r * N`).
+`log2_n` outside 1..20, `r` outside 1..32, `p` outside 1..16, any
+combination needing more than 1 GiB (`128 * r * N`), and any combination whose
+work `p * r * N` exceeds 2^23 (16 times the default; `log2_n = 20, r = 8, p = 1`
+is still allowed). The memory cap bounds allocation and the work cap bounds
+time, so a crafted file can't stall every shell that decrypts it.
 
 Writers currently use `log2_n = 16, r = 8, p = 1`. Readers must use the
 values in the header, not assume these.
