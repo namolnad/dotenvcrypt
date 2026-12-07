@@ -13,7 +13,7 @@ class EncryptorFormatTest < Minitest::Test
 
   def setup
     @key = "throwaway-test-key"
-    @encryptor = Encryptor.new(@key)
+    @encryptor = Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
   end
 
   # --- v1 compatibility -------------------------------------------------
@@ -55,13 +55,32 @@ class EncryptorFormatTest < Minitest::Test
     assert_equal "A=1", @encryptor.decrypt(encrypted)
   end
 
-  def test_v2_uses_default_scrypt_params_and_fresh_salt
+  # The one encrypt at the default cost: every other test uses
+  # TEST_SCRYPT_PARAMS.
+  def test_v2_default_scrypt_params_round_trip
+    encryptor = Encryptor.new(@key)
+    encrypted = encryptor.encrypt("A=1")
+
+    defaults = Encryptor::DEFAULT_SCRYPT_PARAMS
+    assert_equal({ log2_n: 16, r: 8, p: 1 }, defaults)
+    assert_equal [Encryptor::KDF_SCRYPT, 16, 8, 1], decode(encrypted).byteslice(0, 4).unpack("C4")
+    assert_equal "A=1", encryptor.decrypt(encrypted)
+  end
+
+  def test_v2_writes_injected_scrypt_params_and_fresh_salt
     a = decode(@encryptor.encrypt("A=1"))
     b = decode(@encryptor.encrypt("A=1"))
 
-    defaults = Encryptor::DEFAULT_SCRYPT_PARAMS
-    assert_equal [Encryptor::KDF_SCRYPT, defaults[:log2_n], defaults[:r], defaults[:p]], a.byteslice(0, 4).unpack("C4")
+    params = TEST_SCRYPT_PARAMS
+    assert_equal [Encryptor::KDF_SCRYPT, params[:log2_n], params[:r], params[:p]], a.byteslice(0, 4).unpack("C4")
     refute_equal salt_of(a), salt_of(b)
+  end
+
+  def test_out_of_range_scrypt_params_rejected_at_construction
+    [{ log2_n: 0, r: 8, p: 1 }, { log2_n: 21, r: 8, p: 1 }, { log2_n: 10, r: 0, p: 1 },
+     { log2_n: 10, r: 8, p: 17 }, { log2_n: 10, r: "8", p: 1 }].each do |params|
+      assert_raises(ArgumentError, params.inspect) { Encryptor.new(@key, scrypt_params: params) }
+    end
   end
 
   # Decodes a v2 payload by hand, following docs/format.md, to pin the layout
@@ -155,10 +174,75 @@ class EncryptorFormatTest < Minitest::Test
   end
 
   def test_encrypt_with_empty_key_raises_encryption_error
-    assert_raises(Dotenvcrypt::Core::EncryptionError) { Encryptor.new("").encrypt("A=1") }
+    assert_raises(Dotenvcrypt::Core::EncryptionError) { Encryptor.new("", scrypt_params: TEST_SCRYPT_PARAMS).encrypt("A=1") }
+  end
+
+  # --- reencrypt and upgrade -------------------------------------------
+
+  def test_reencrypt_round_trips_under_new_key_only
+    encrypted = @encryptor.encrypt(FIXTURE_PLAINTEXT)
+    new_key = Encryptor.generate_key
+
+    rekeyed = @encryptor.reencrypt(encrypted, new_key)
+
+    assert_equal 2, Encryptor.format_version(rekeyed)
+    assert_equal FIXTURE_PLAINTEXT, Encryptor.new(new_key).decrypt(rekeyed)
+    assert_raises(Dotenvcrypt::Core::DecryptionError) { @encryptor.decrypt(rekeyed) }
+  end
+
+  def test_reencrypt_keeps_injected_scrypt_params
+    rekeyed = @encryptor.reencrypt(@encryptor.encrypt("A=1"), "another-key")
+
+    assert_equal TEST_SCRYPT_PARAMS[:log2_n], decode(rekeyed).getbyte(1)
+  end
+
+  def test_reencrypt_upgrades_v1
+    v1 = File.read(File.join(FIXTURES, "v1.env.enc"))
+    old = Encryptor.new(V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    rekeyed = old.reencrypt(v1, "another-key")
+
+    assert_equal 2, Encryptor.format_version(rekeyed)
+    assert_equal FIXTURE_PLAINTEXT, Encryptor.new("another-key").decrypt(rekeyed)
+  end
+
+  def test_reencrypt_refuses_empty_or_same_key
+    encrypted = @encryptor.encrypt("A=1")
+
+    assert_raises(Dotenvcrypt::Core::EncryptionError) { @encryptor.reencrypt(encrypted, "") }
+    assert_raises(Dotenvcrypt::Core::EncryptionError) { @encryptor.reencrypt(encrypted, nil) }
+    error = assert_raises(Dotenvcrypt::Core::EncryptionError) { @encryptor.reencrypt(encrypted, @key) }
+    assert_match(/same as the current key/, error.message)
+  end
+
+  def test_reencrypt_with_wrong_current_key_raises_decryption_error
+    encrypted = Encryptor.new("other", scrypt_params: TEST_SCRYPT_PARAMS).encrypt("A=1")
+
+    assert_raises(Dotenvcrypt::Core::DecryptionError) { @encryptor.reencrypt(encrypted, "new-key") }
+  end
+
+  def test_upgrade_turns_v1_into_v2_under_the_same_key
+    v1 = File.read(File.join(FIXTURES, "v1.env.enc"))
+    encryptor = Encryptor.new(V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    upgraded = encryptor.upgrade(v1)
+
+    assert_equal 2, Encryptor.format_version(upgraded)
+    assert_equal FIXTURE_PLAINTEXT, encryptor.decrypt(upgraded)
   end
 
   # --- keygen -----------------------------------------------------------
+
+  def test_weak_key
+    assert Encryptor.weak_key?("x" * 31)
+    assert Encryptor.weak_key?("correct horse battery staple and then some more words")
+    assert Encryptor.weak_key?("#{"a" * 40}\n")
+    assert Encryptor.weak_key?("")
+    assert Encryptor.weak_key?(nil)
+    refute Encryptor.weak_key?(SecureRandom.alphanumeric(32))
+    refute Encryptor.weak_key?(SecureRandom.alphanumeric(52))
+    refute Encryptor.weak_key?(Encryptor.generate_key)
+  end
 
   def test_generate_key_is_64_hex_chars_and_random
     a = Encryptor.generate_key
@@ -170,7 +254,7 @@ class EncryptorFormatTest < Minitest::Test
 
   def test_generated_key_round_trips
     key = Encryptor.generate_key
-    encryptor = Encryptor.new(key)
+    encryptor = Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS)
 
     assert_equal "A=1", encryptor.decrypt(encryptor.encrypt("A=1"))
   end

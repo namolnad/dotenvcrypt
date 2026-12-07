@@ -49,10 +49,24 @@ module Dotenvcrypt
 
       GENERATED_KEY_BYTES = 32
 
+      # Below this length a key is treated as weak by .weak_key?: 32 random
+      # characters from even a small alphabet are beyond offline guessing.
+      MIN_STRONG_KEY_LENGTH = 32
+
       # A random 256-bit key to use instead of a passphrase. Hex, so it has no
       # characters that a shell quotes or a terminal treats as a word break.
       def self.generate_key
         OpenSSL::Random.random_bytes(GENERATED_KEY_BYTES).unpack1('H*')
+      end
+
+      # Whether a key looks guessable: short, or containing whitespace, which
+      # marks a passphrase of words. A guessable key can be attacked offline
+      # from the encrypted file however slow the key derivation is. Any long
+      # key without whitespace passes, so random keys from other generators
+      # are not flagged; this is a heuristic, not a strength measure.
+      def self.weak_key?(key)
+        text = key.to_s
+        text.length < MIN_STRONG_KEY_LENGTH || text.match?(/\s/)
       end
 
       # The format version of an encrypted payload: 1 for unmarked (legacy)
@@ -68,15 +82,25 @@ module Dotenvcrypt
         Integer(match[1], 10)
       end
 
-      def initialize(encryption_key)
+      # scrypt_params sets the cost #encrypt writes into new files; decrypt
+      # always uses the parameters stored in the file. Lower values exist for
+      # tests and are not meant for real files.
+      def initialize(encryption_key, scrypt_params: DEFAULT_SCRYPT_PARAMS)
+        params = { log2_n: scrypt_params[:log2_n], r: scrypt_params[:r], p: scrypt_params[:p] }
+        unless scrypt_params_in_range?(params)
+          raise ArgumentError,
+                "scrypt parameters out of range (log2 N=#{params[:log2_n]}, r=#{params[:r]}, p=#{params[:p]})"
+        end
+
         @encryption_key = encryption_key
+        @scrypt_params = params.freeze
       end
 
       # Encrypt data in the current (v2) format.
       def encrypt(data)
         raise EncryptionError, 'Encryption key is empty' if encryption_key.nil? || encryption_key.empty?
 
-        params = DEFAULT_SCRYPT_PARAMS
+        params = scrypt_params
         salt = OpenSSL::Random.random_bytes(SALT_SIZE)
         header = [KDF_SCRYPT, params[:log2_n], params[:r], params[:p]].pack('C4') + salt
 
@@ -105,9 +129,27 @@ module Dotenvcrypt
         end
       end
 
+      # Decrypt a v1 or v2 payload with this key and encrypt the plaintext again
+      # in the current format under new_key. The plaintext exists only in
+      # memory. Refuses an empty new key, and the current key, because
+      # rotating to the same key would look like a rotation and change nothing.
+      def reencrypt(encoded_data, new_key)
+        raise EncryptionError, 'New key is empty' if new_key.nil? || new_key.empty?
+        raise EncryptionError, 'New key is the same as the current key' if new_key == encryption_key
+
+        plaintext = decrypt(encoded_data)
+        self.class.new(new_key, scrypt_params: scrypt_params).encrypt(plaintext)
+      end
+
+      # Decrypt a payload and encrypt it again in the current format under the
+      # same key, with a fresh salt and IV. The plaintext exists only in memory.
+      def upgrade(encoded_data)
+        encrypt(decrypt(encoded_data))
+      end
+
       private
 
-      attr_reader :encryption_key
+      attr_reader :encryption_key, :scrypt_params
 
       def decrypt_v1(encoded_data)
         data = decode_base64(encoded_data)
@@ -142,7 +184,10 @@ module Dotenvcrypt
         end
 
         params = { log2_n: log2_n, r: r, p: p }
-        validate_scrypt_params!(params)
+        unless scrypt_params_in_range?(params)
+          raise InvalidFormatError,
+                "Malformed v2 file: scrypt parameters out of range (log2 N=#{log2_n}, r=#{r}, p=#{p})"
+        end
 
         iv = data.byteslice(V2_HEADER_SIZE, IV_SIZE)
         auth_tag = data.byteslice(V2_HEADER_SIZE + IV_SIZE, AUTH_TAG_SIZE)
@@ -160,16 +205,14 @@ module Dotenvcrypt
         raise DecryptionError, 'Invalid key, corrupted file, or tampering detected'
       end
 
-      def validate_scrypt_params!(params)
+      def scrypt_params_in_range?(params)
         log2_n, r, p = params.values_at(:log2_n, :r, :p)
-        valid = log2_n.between?(1, MAX_LOG2_N) &&
-                r.between?(1, MAX_R) &&
-                p.between?(1, MAX_P) &&
-                128 * r * (2**log2_n) <= MAX_SCRYPT_MEMORY
-        return if valid
+        return false unless [log2_n, r, p].all? { |value| value.is_a?(Integer) }
 
-        raise InvalidFormatError,
-              "Malformed v2 file: scrypt parameters out of range (log2 N=#{log2_n}, r=#{r}, p=#{p})"
+        log2_n.between?(1, MAX_LOG2_N) &&
+          r.between?(1, MAX_R) &&
+          p.between?(1, MAX_P) &&
+          128 * r * (2**log2_n) <= MAX_SCRYPT_MEMORY
       end
 
       def scrypt(salt, params)

@@ -5,7 +5,7 @@ require "test_helper"
 class EncryptorTest < Minitest::Test
   def setup
     @key = "test-encryption-key"
-    @encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
+    @encryptor = Dotenvcrypt::Core::Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
   end
 
   def test_encrypt_returns_v2_marked_base64_string
@@ -42,8 +42,8 @@ class EncryptorTest < Minitest::Test
 
   def test_different_keys_produce_different_ciphertexts
     data = "SECRET=value"
-    encryptor1 = Dotenvcrypt::Core::Encryptor.new("key1")
-    encryptor2 = Dotenvcrypt::Core::Encryptor.new("key2")
+    encryptor1 = Dotenvcrypt::Core::Encryptor.new("key1", scrypt_params: TEST_SCRYPT_PARAMS)
+    encryptor2 = Dotenvcrypt::Core::Encryptor.new("key2", scrypt_params: TEST_SCRYPT_PARAMS)
 
     encrypted1 = encryptor1.encrypt(data)
     encrypted2 = encryptor2.encrypt(data)
@@ -55,7 +55,7 @@ class EncryptorTest < Minitest::Test
     data = "SECRET=value"
     encrypted = @encryptor.encrypt(data)
 
-    wrong_encryptor = Dotenvcrypt::Core::Encryptor.new("wrong-key")
+    wrong_encryptor = Dotenvcrypt::Core::Encryptor.new("wrong-key", scrypt_params: TEST_SCRYPT_PARAMS)
 
     error = assert_raises(Dotenvcrypt::Core::DecryptionError) do
       wrong_encryptor.decrypt(encrypted)
