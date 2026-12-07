@@ -93,8 +93,14 @@ dotenvcrypt looks for your encryption key in these locations (in order):
 ### Shell Integration Example
 
 ```bash
-# One-time setup: generate a random key and store it in 1Password
-op item create --category=password --title=dotenvcrypt "password=$(dotenvcrypt keygen)"
+# One-time setup: generate a random key and store it in 1Password. The key
+# travels through pipes as a JSON item template on stdin, never as a
+# command-line argument, where other processes could see it.
+dotenvcrypt keygen |
+  jq -R '{title: "dotenvcrypt", category: "PASSWORD",
+          fields: [{id: "password", type: "CONCEALED", purpose: "PASSWORD",
+                    label: "password", value: .}]}' |
+  op item create -
 ```
 
 Then add this to your shell profile (`.zshrc`, `.bashrc`, etc.) to automatically load variables:
