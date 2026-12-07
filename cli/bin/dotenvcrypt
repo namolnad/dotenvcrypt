@@ -19,6 +19,8 @@ opt_parser = OptionParser.new do |opts|
   opts.separator "  encrypt [input_file] [output_file]  Encrypt .env file (default: #{UNENCRYPTED_FILE} to #{ENCRYPTED_FILE})"
   opts.separator "  decrypt [file]                      Decrypt to stdout (default: #{ENCRYPTED_FILE})"
   opts.separator "  edit [file]                         Edit encrypted file (default: #{ENCRYPTED_FILE})"
+  opts.separator "  upgrade [file]                      Re-encrypt a pre-0.8.0 (v1) file in the current format, same key"
+  opts.separator "  rekey [file]                        Re-encrypt with a new key (from --new-key-file, DOTENVCRYPT_NEW_KEY or a prompt)"
   opts.separator "  keygen                              Print a new random key (recommended over a passphrase)"
 
   opts.separator ""
@@ -26,6 +28,10 @@ opt_parser = OptionParser.new do |opts|
 
   opts.on("-k", "--key KEY", "Encryption key") do |key|
     options[:key] = key
+  end
+
+  opts.on("--new-key-file PATH", "rekey: read the new key from this file") do |path|
+    options[:new_key_file] = path
   end
 
   opts.on("-h", "--help", "Show this help message") do
@@ -50,6 +56,19 @@ if command.nil?
   exit 1
 end
 
+# Options may also follow the command (`dotenvcrypt rekey --new-key-file k`).
+begin
+  opt_parser.parse!(ARGV)
+rescue OptionParser::ParseError => e
+  warn "❌ #{e.message}"
+  exit 1
+end
+
+if options[:new_key_file] && command != 'rekey'
+  warn "❌ --new-key-file only applies to rekey"
+  exit 1
+end
+
 # keygen creates a key, so it must not look one up (or prompt for one) first.
 if command == 'keygen'
   Dotenvcrypt::CLI::Commands.keygen
@@ -69,6 +88,16 @@ when 'decrypt'
   commands.decrypt_file(ARGV[0] || ENCRYPTED_FILE)
 when 'edit'
   commands.edit_file(ARGV[0] || ENCRYPTED_FILE)
+when 'upgrade'
+  commands.upgrade_file(ARGV[0] || ENCRYPTED_FILE)
+when 'rekey'
+  begin
+    new_key = Dotenvcrypt::CLI::KeyManager.fetch_new_key(options[:new_key_file])
+  rescue Dotenvcrypt::CLI::NewKeyError => e
+    warn "❌ #{e.message}"
+    exit 1
+  end
+  commands.rekey_file(ARGV[0] || ENCRYPTED_FILE, new_key)
 else
   puts "Unknown command: #{command}"
   puts opt_parser

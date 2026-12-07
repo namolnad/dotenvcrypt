@@ -1,24 +1,29 @@
 # frozen_string_literal: true
 
+require 'securerandom'
 require 'tempfile'
 
 module Dotenvcrypt
   module CLI
     class Commands
+      CURRENT_FORMAT_VERSION = 2
+
       # Print a new random key. Needs no existing key, so it is a class method.
       def self.keygen
         puts Dotenvcrypt::Core::Encryptor.generate_key
       end
 
-      def initialize(key:)
+      # scrypt_params is the cost written into new files; tests lower it.
+      def initialize(key:, scrypt_params: Dotenvcrypt::Core::Encryptor::DEFAULT_SCRYPT_PARAMS)
         @key = key
-        @encryptor = Dotenvcrypt::Core::Encryptor.new(key)
+        @encryptor = Dotenvcrypt::Core::Encryptor.new(key, scrypt_params: scrypt_params)
       end
 
       # Encrypt an existing `.env` file
       def encrypt_file(unencrypted_file, encrypted_file)
         fail_with("File not found: #{unencrypted_file}") unless File.exist?(unencrypted_file)
 
+        warn_if_weak_key(@key)
         encrypted_data = @encryptor.encrypt(File.read(unencrypted_file))
         File.write(encrypted_file, encrypted_data)
 
@@ -40,9 +45,9 @@ module Dotenvcrypt
         fail_with("Decryption failed: #{e.message}")
       end
 
-      # Edit decrypted env, then re-encrypt. A file still in the legacy format
-      # is re-saved in the current one even when the contents are unchanged,
-      # so that any edit moves it onto the stronger key derivation.
+      # Edit decrypted env, then re-encrypt. An unchanged file is left exactly
+      # as it was, even in the legacy format: upgrading makes it unreadable to
+      # dotenvcrypt before 0.8.0, so that is left to an explicit `upgrade`.
       def edit_file(encrypted_file)
         fail_with("File not found: #{encrypted_file}") unless File.exist?(encrypted_file)
 
@@ -61,16 +66,15 @@ module Dotenvcrypt
 
           updated_content = File.read(temp_file.path)
 
-          if updated_content != original_content || legacy
-            File.write(encrypted_file, @encryptor.encrypt(updated_content))
+          if updated_content == original_content
+            puts "No changes; #{encrypted_file} left as it was"
+            warn_legacy_format(encrypted_file) if legacy
+          else
+            warn_if_weak_key(@key)
+            atomic_write(encrypted_file, @encryptor.encrypt(updated_content))
+            warn_upgraded(encrypted_file) if legacy
+            puts "🔒 Encrypted and saved #{encrypted_file}"
           end
-
-          if legacy
-            warn "⬆️  Upgraded #{encrypted_file} from format v1 to v2 (scrypt key derivation). " \
-                 'dotenvcrypt versions before 0.8.0 cannot read v2 files.'
-          end
-
-          puts "🔒 Encrypted and saved #{encrypted_file}"
         rescue Dotenvcrypt::Core::InvalidFormatError => e
           fail_with(e.message)
         rescue Dotenvcrypt::Core::DecryptionError => e
@@ -82,7 +86,96 @@ module Dotenvcrypt
         end
       end
 
+      # Re-encrypt a legacy (v1) file in the current format under the same
+      # key. The plaintext stays in memory and the file is replaced in one
+      # rename, so it is never left half written.
+      def upgrade_file(encrypted_file)
+        fail_with("File not found: #{encrypted_file}") unless File.exist?(encrypted_file)
+
+        encrypted_content = File.read(encrypted_file)
+        if Dotenvcrypt::Core::Encryptor.format_version(encrypted_content) == CURRENT_FORMAT_VERSION
+          puts "#{encrypted_file} is already in the current format (v#{CURRENT_FORMAT_VERSION}); nothing to do"
+          return
+        end
+
+        upgraded = @encryptor.upgrade(encrypted_content)
+        warn_if_weak_key(@key)
+        atomic_write(encrypted_file, upgraded)
+        warn_upgraded(encrypted_file)
+      rescue Dotenvcrypt::Core::InvalidFormatError => e
+        fail_with(e.message)
+      rescue Dotenvcrypt::Core::DecryptionError => e
+        fail_with("Decryption failed: #{e.message}")
+      rescue Dotenvcrypt::Core::EncryptionError => e
+        fail_with("Encryption failed: #{e.message}")
+      end
+
+      # Decrypt with the current key and re-encrypt under new_key, in the
+      # current format. The plaintext stays in memory and the file is replaced
+      # in one rename. Nothing names the key in the output.
+      def rekey_file(encrypted_file, new_key)
+        fail_with("File not found: #{encrypted_file}") unless File.exist?(encrypted_file)
+
+        encrypted_content = File.read(encrypted_file)
+        legacy = Dotenvcrypt::Core::Encryptor.format_version(encrypted_content) == 1
+        rekeyed = @encryptor.reencrypt(encrypted_content, new_key)
+        warn_if_weak_key(new_key)
+        atomic_write(encrypted_file, rekeyed)
+
+        warn_upgraded(encrypted_file) if legacy
+        puts "🔑 Re-encrypted #{encrypted_file} with the new key. The old key no longer opens it."
+      rescue Dotenvcrypt::Core::InvalidFormatError => e
+        fail_with(e.message)
+      rescue Dotenvcrypt::Core::DecryptionError => e
+        fail_with("Decryption with the current key failed: #{e.message}")
+      rescue Dotenvcrypt::Core::EncryptionError => e
+        fail_with("Re-encryption failed: #{e.message}")
+      end
+
       private
+
+      # Replace path's contents in one rename, so a crash or full disk leaves
+      # either the old file or the new one, never a partial one. A symlink is
+      # followed and its target replaced, so the link itself survives. The
+      # temporary file is created 0600 and given the original file's mode.
+      def atomic_write(path, data)
+        target = File.realpath(path)
+        mode = File.stat(target).mode & 0o7777
+        temp_path = File.join(File.dirname(target), ".#{File.basename(target)}.#{SecureRandom.hex(8)}.tmp")
+
+        File.open(temp_path, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
+          file.write(data)
+          file.flush
+          file.fsync
+        end
+        File.chmod(mode, temp_path)
+        File.rename(temp_path, target)
+      ensure
+        File.unlink(temp_path) if temp_path && File.exist?(temp_path)
+      end
+
+      # Warned once per command, and never on decrypt, which runs in every new
+      # shell in the documented setup.
+      def warn_if_weak_key(key)
+        return unless Dotenvcrypt::Core::Encryptor.weak_key?(key)
+        return if @warned_weak_key
+
+        @warned_weak_key = true
+        warn '⚠️  This key looks weak (shorter than 32 characters, or a passphrase with spaces). ' \
+             'Anyone with the encrypted file can guess at it offline. Generate a random key with ' \
+             '`dotenvcrypt keygen` and switch to it with `dotenvcrypt rekey`.'
+      end
+
+      def warn_legacy_format(encrypted_file)
+        warn "ℹ️  #{encrypted_file} is in the legacy v1 format, whose key derivation is weak. " \
+             "Run `dotenvcrypt upgrade #{encrypted_file}` to move it to v2; " \
+             'after that it needs dotenvcrypt 0.8.0 or later to read.'
+      end
+
+      def warn_upgraded(encrypted_file)
+        warn "⬆️  Upgraded #{encrypted_file} from format v1 to v2 (scrypt key derivation). " \
+             'dotenvcrypt versions before 0.8.0 cannot read v2 files.'
+      end
 
       def fail_with(message)
         warn "❌ #{message}"

@@ -11,7 +11,7 @@ class CommandsTest < Minitest::Test
 
   def setup
     @key = "test-key"
-    @commands = Dotenvcrypt::CLI::Commands.new(key: @key)
+    @commands = Dotenvcrypt::CLI::Commands.new(key: @key, scrypt_params: TEST_SCRYPT_PARAMS)
     @temp_dir = Dir.mktmpdir
     @unencrypted_file = File.join(@temp_dir, "test.env")
     @encrypted_file = File.join(@temp_dir, "test.env.enc")
@@ -33,7 +33,7 @@ class CommandsTest < Minitest::Test
     assert_match(/Encrypted.*test\.env.*test\.env\.enc/, output.join)
 
     # Verify it can be decrypted
-    encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
+    encryptor = Dotenvcrypt::Core::Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
     decrypted = encryptor.decrypt(File.read(@encrypted_file))
     assert_equal "SECRET=value123", decrypted
   end
@@ -49,7 +49,7 @@ class CommandsTest < Minitest::Test
   def test_decrypt_file_outputs_decrypted_content
     # First encrypt a file
     File.write(@unencrypted_file, "KEY1=value1\nKEY2=value2")
-    encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
+    encryptor = Dotenvcrypt::Core::Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
     File.write(@encrypted_file, encryptor.encrypt(File.read(@unencrypted_file)))
 
     output = capture_io do
@@ -71,11 +71,11 @@ class CommandsTest < Minitest::Test
   def test_decrypt_file_exits_on_wrong_key
     # Encrypt with one key
     File.write(@unencrypted_file, "SECRET=value")
-    encryptor1 = Dotenvcrypt::Core::Encryptor.new("correct-key")
+    encryptor1 = Dotenvcrypt::Core::Encryptor.new("correct-key", scrypt_params: TEST_SCRYPT_PARAMS)
     File.write(@encrypted_file, encryptor1.encrypt(File.read(@unencrypted_file)))
 
     # Try to decrypt with wrong key
-    wrong_commands = Dotenvcrypt::CLI::Commands.new(key: "wrong-key")
+    wrong_commands = Dotenvcrypt::CLI::Commands.new(key: "wrong-key", scrypt_params: TEST_SCRYPT_PARAMS)
 
     assert_exit_with_code(1) do
       capture_io do
@@ -85,7 +85,7 @@ class CommandsTest < Minitest::Test
   end
 
   def test_edit_file_updates_encrypted_file
-    encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
+    encryptor = Dotenvcrypt::Core::Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
     File.write(@encrypted_file, encryptor.encrypt("A=1\n"))
 
     out, err = with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
@@ -96,7 +96,7 @@ class CommandsTest < Minitest::Test
   end
 
   def test_edit_file_leaves_unchanged_v2_file_untouched
-    encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
+    encryptor = Dotenvcrypt::Core::Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
     original = encryptor.encrypt("A=1\n")
     File.write(@encrypted_file, original)
 
@@ -106,28 +106,41 @@ class CommandsTest < Minitest::Test
     refute_match(/Upgraded/, err)
   end
 
-  def test_edit_file_migrates_unchanged_v1_file_to_v2
+  def test_edit_file_leaves_unchanged_v1_file_untouched_and_suggests_upgrade
     FileUtils.cp(V1_FIXTURE, @encrypted_file)
-    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY)
+    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
 
-    _out, err = with_editor { capture_io { commands.edit_file(@encrypted_file) } }
+    out, err = with_editor { capture_io { commands.edit_file(@encrypted_file) } }
 
-    migrated = File.read(@encrypted_file)
-    assert_equal 2, Dotenvcrypt::Core::Encryptor.format_version(migrated)
-    assert_equal FIXTURE_PLAINTEXT, Dotenvcrypt::Core::Encryptor.new(V1_FIXTURE_KEY).decrypt(migrated)
-    assert_match(/Upgraded .* from format v1 to v2/, err)
+    assert_equal File.binread(V1_FIXTURE), File.binread(@encrypted_file)
+    assert_match(/No changes/, out)
+    assert_match(/legacy v1 format/, err)
+    assert_includes err, "dotenvcrypt upgrade #{@encrypted_file}"
+    assert_match(/0\.8\.0/, err)
+    refute_match(/Upgraded/, err)
+    refute_match(/looks weak/, err)
   end
 
   def test_edit_file_migrates_edited_v1_file_to_v2
     FileUtils.cp(V1_FIXTURE, @encrypted_file)
-    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY)
+    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
 
     _out, err = with_editor(appending: "NEW=1") { capture_io { commands.edit_file(@encrypted_file) } }
 
     migrated = File.read(@encrypted_file)
     assert_equal 2, Dotenvcrypt::Core::Encryptor.format_version(migrated)
-    assert_equal FIXTURE_PLAINTEXT + "NEW=1\n", Dotenvcrypt::Core::Encryptor.new(V1_FIXTURE_KEY).decrypt(migrated)
+    assert_equal FIXTURE_PLAINTEXT + "NEW=1\n", Dotenvcrypt::Core::Encryptor.new(V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS).decrypt(migrated)
     assert_match(/Upgraded/, err)
+  end
+
+  def test_edit_file_keeps_file_mode
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+    File.chmod(0o640, @encrypted_file)
+
+    with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
+
+    assert_equal 0o640, File.stat(@encrypted_file).mode & 0o777
+    assert_equal ["editor", "test.env.enc"], Dir.children(@temp_dir).sort
   end
 
   def test_edit_file_with_wrong_key_leaves_v1_file_untouched
@@ -157,14 +170,14 @@ class CommandsTest < Minitest::Test
 
   def test_decrypt_file_reads_v1
     out, _err = capture_io do
-      Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY).decrypt_file(V1_FIXTURE)
+      Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS).decrypt_file(V1_FIXTURE)
     end
 
     assert_equal FIXTURE_PLAINTEXT, out
   end
 
   def test_decrypt_file_errors_go_to_stderr_not_stdout
-    File.write(@encrypted_file, Dotenvcrypt::Core::Encryptor.new("correct-key").encrypt("A=1"))
+    File.write(@encrypted_file, Dotenvcrypt::Core::Encryptor.new("correct-key", scrypt_params: TEST_SCRYPT_PARAMS).encrypt("A=1"))
 
     out, err = capture_io do
       assert_exit_with_code(1) { @commands.decrypt_file(@encrypted_file) }
@@ -202,7 +215,230 @@ class CommandsTest < Minitest::Test
     assert_match(/\A[0-9a-f]{64}\n\z/, out)
   end
 
+  # --- upgrade -----------------------------------------------------------
+
+  def test_upgrade_file_turns_v1_into_v2_with_the_same_key
+    FileUtils.cp(V1_FIXTURE, @encrypted_file)
+    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.upgrade_file(@encrypted_file) }
+
+    upgraded = File.read(@encrypted_file)
+    assert_equal 2, Dotenvcrypt::Core::Encryptor.format_version(upgraded)
+    assert_equal FIXTURE_PLAINTEXT, Dotenvcrypt::Core::Encryptor.new(V1_FIXTURE_KEY).decrypt(upgraded)
+    assert_match(/Upgraded .* from format v1 to v2/, err)
+    assert_equal ["test.env.enc"], Dir.children(@temp_dir)
+  end
+
+  def test_upgrade_file_leaves_v2_file_untouched
+    original = encrypt_with(@key, "A=1\n")
+    File.write(@encrypted_file, original)
+
+    out, err = capture_io { @commands.upgrade_file(@encrypted_file) }
+
+    assert_equal original, File.read(@encrypted_file)
+    assert_match(/already in the current format/, out)
+    assert_empty err
+  end
+
+  def test_upgrade_file_with_wrong_key_leaves_file_untouched
+    FileUtils.cp(V1_FIXTURE, @encrypted_file)
+
+    capture_io { assert_exit_with_code(1) { @commands.upgrade_file(@encrypted_file) } }
+
+    assert_equal File.binread(V1_FIXTURE), File.binread(@encrypted_file)
+  end
+
+  # --- rekey -------------------------------------------------------------
+
+  def test_rekey_file_round_trips_and_old_key_no_longer_opens
+    File.write(@encrypted_file, encrypt_with(@key, FIXTURE_PLAINTEXT))
+    new_key = Dotenvcrypt::Core::Encryptor.generate_key
+
+    out, err = capture_io { @commands.rekey_file(@encrypted_file, new_key) }
+
+    rekeyed = File.read(@encrypted_file)
+    assert_equal FIXTURE_PLAINTEXT, Dotenvcrypt::Core::Encryptor.new(new_key).decrypt(rekeyed)
+    assert_raises(Dotenvcrypt::Core::DecryptionError) { Dotenvcrypt::Core::Encryptor.new(@key).decrypt(rekeyed) }
+    assert_match(/Re-encrypted .*test\.env\.enc/, out)
+    refute_includes out + err, new_key
+    refute_includes out + err, @key
+  end
+
+  def test_rekey_file_creates_no_other_file
+    File.write(@encrypted_file, encrypt_with(@key, FIXTURE_PLAINTEXT))
+
+    capture_io { @commands.rekey_file(@encrypted_file, Dotenvcrypt::Core::Encryptor.generate_key) }
+
+    assert_equal ["test.env.enc"], Dir.children(@temp_dir)
+    refute_includes File.read(@encrypted_file), "fixture-not-a-secret"
+  end
+
+  def test_rekey_file_keeps_file_mode_and_symlink
+    target = File.join(@temp_dir, "real.env.enc")
+    File.write(target, encrypt_with(@key, "A=1\n"))
+    File.chmod(0o600, target)
+    File.symlink(target, @encrypted_file)
+
+    capture_io { @commands.rekey_file(@encrypted_file, Dotenvcrypt::Core::Encryptor.generate_key) }
+
+    assert File.symlink?(@encrypted_file)
+    assert_equal 0o600, File.stat(target).mode & 0o777
+    assert_equal ["real.env.enc", "test.env.enc"], Dir.children(@temp_dir).sort
+  end
+
+  def test_rekey_file_with_wrong_current_key_leaves_file_byte_identical
+    original = encrypt_with("some-other-key", "A=1\n")
+    File.write(@encrypted_file, original)
+
+    _out, err = capture_io do
+      assert_exit_with_code(1) { @commands.rekey_file(@encrypted_file, Dotenvcrypt::Core::Encryptor.generate_key) }
+    end
+
+    assert_equal original, File.binread(@encrypted_file)
+    assert_match(/Decryption with the current key failed/, err)
+    assert_equal ["test.env.enc"], Dir.children(@temp_dir)
+  end
+
+  def test_rekey_file_refuses_same_or_empty_new_key
+    original = encrypt_with(@key, "A=1\n")
+    File.write(@encrypted_file, original)
+
+    ["", @key].each do |new_key|
+      _out, err = capture_io { assert_exit_with_code(1) { @commands.rekey_file(@encrypted_file, new_key) } }
+      assert_match(/New key is (empty|the same as the current key)/, err)
+      assert_equal original, File.binread(@encrypted_file)
+    end
+  end
+
+  def test_rekey_file_upgrades_v1
+    FileUtils.cp(V1_FIXTURE, @encrypted_file)
+    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+    new_key = Dotenvcrypt::Core::Encryptor.generate_key
+
+    _out, err = capture_io { commands.rekey_file(@encrypted_file, new_key) }
+
+    rekeyed = File.read(@encrypted_file)
+    assert_equal 2, Dotenvcrypt::Core::Encryptor.format_version(rekeyed)
+    assert_equal FIXTURE_PLAINTEXT, Dotenvcrypt::Core::Encryptor.new(new_key).decrypt(rekeyed)
+    assert_match(/Upgraded/, err)
+  end
+
+  # The real executable, in a sandboxed HOME and working directory, so that
+  # option parsing after the command and the new-key sources are covered.
+  def test_rekey_executable_with_new_key_file_and_env
+    old_key = Dotenvcrypt::Core::Encryptor.generate_key
+    file_key = Dotenvcrypt::Core::Encryptor.generate_key
+    env_key = Dotenvcrypt::Core::Encryptor.generate_key
+    File.write(@encrypted_file, encrypt_with(old_key, "A=1\n"))
+    key_file = File.join(@temp_dir, "new.key")
+    File.write(key_file, "#{file_key}\n")
+
+    out, err, status = run_executable({ "DOTENVCRYPT_KEY" => old_key }, "rekey", "--new-key-file", key_file, @encrypted_file)
+    assert status.success?, err
+    assert_equal "A=1\n", Dotenvcrypt::Core::Encryptor.new(file_key).decrypt(File.read(@encrypted_file))
+    [old_key, file_key].each { |key| refute_includes out + err, key }
+
+    out, err, status = run_executable({ "DOTENVCRYPT_KEY" => file_key, "DOTENVCRYPT_NEW_KEY" => env_key }, "rekey", @encrypted_file)
+    assert status.success?, err
+    assert_equal "A=1\n", Dotenvcrypt::Core::Encryptor.new(env_key).decrypt(File.read(@encrypted_file))
+    [file_key, env_key].each { |key| refute_includes out + err, key }
+  end
+
+  def test_new_key_file_rejected_outside_rekey
+    _out, err, status = run_executable({ "DOTENVCRYPT_KEY" => "k" }, "decrypt", "--new-key-file", "x", @encrypted_file)
+
+    refute status.success?
+    assert_match(/only applies to rekey/, err)
+  end
+
+  # --- weak-key warning ----------------------------------------------------
+
+  def test_encrypt_warns_once_for_a_weak_key
+    File.write(@unencrypted_file, "A=1")
+
+    _out, err = capture_io { @commands.encrypt_file(@unencrypted_file, @encrypted_file) }
+
+    assert_equal 1, err.scan(/looks weak/).size
+    assert_match(/dotenvcrypt keygen/, err)
+    assert_match(/dotenvcrypt rekey/, err)
+  end
+
+  def test_weak_key_warning_by_key_shape
+    {
+      "x" * 31 => true,
+      "correct horse battery staple and then some more words" => true,
+      "abcdefghijklmnopqrstuvwxyz0123456789\tABCDEF" => true,
+      SecureRandom.alphanumeric(32) => false,
+      SecureRandom.alphanumeric(52) => false,
+      Dotenvcrypt::Core::Encryptor.generate_key => false
+    }.each do |key, warns|
+      File.write(@unencrypted_file, "A=1")
+      commands = Dotenvcrypt::CLI::Commands.new(key: key, scrypt_params: TEST_SCRYPT_PARAMS)
+
+      _out, err = capture_io { commands.encrypt_file(@unencrypted_file, @encrypted_file) }
+
+      assert_equal warns, err.include?("looks weak"), "key of length #{key.length}"
+    end
+  end
+
+  def test_decrypt_never_warns_about_a_weak_key
+    File.write(@encrypted_file, encrypt_with(@key, "A=1"))
+
+    _out, err = capture_io { @commands.decrypt_file(@encrypted_file) }
+
+    assert_empty err
+  end
+
+  def test_edit_that_writes_warns_about_a_weak_key
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+
+    _out, err = with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
+
+    assert_match(/looks weak/, err)
+  end
+
+  def test_edit_without_changes_does_not_warn_about_a_weak_key
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+
+    _out, err = with_editor { capture_io { @commands.edit_file(@encrypted_file) } }
+
+    assert_empty err
+  end
+
+  def test_upgrade_warns_about_a_weak_key
+    FileUtils.cp(V1_FIXTURE, @encrypted_file)
+    commands = Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.upgrade_file(@encrypted_file) }
+
+    assert_match(/looks weak/, err)
+  end
+
+  def test_rekey_checks_the_new_key_not_the_old
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+    generated = Dotenvcrypt::Core::Encryptor.generate_key
+
+    _out, err = capture_io { @commands.rekey_file(@encrypted_file, generated) }
+    refute_match(/looks weak/, err)
+
+    commands = Dotenvcrypt::CLI::Commands.new(key: generated, scrypt_params: TEST_SCRYPT_PARAMS)
+    _out, err = capture_io { commands.rekey_file(@encrypted_file, "a passphrase") }
+    assert_match(/looks weak/, err)
+  end
+
   private
+
+  def encrypt_with(key, plaintext)
+    Dotenvcrypt::Core::Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS).encrypt(plaintext)
+  end
+
+  def run_executable(env, *args)
+    sandbox = { "HOME" => @temp_dir, "XDG_CONFIG_HOME" => @temp_dir, "DOTENVCRYPT_KEY" => nil,
+                "DOTENVCRYPT_NEW_KEY" => nil }
+    Open3.capture3(sandbox.merge(env), RbConfig.ruby, "-I", LIB_DIR, EXECUTABLE, *args,
+                   chdir: @temp_dir, stdin_data: "")
+  end
 
   def with_editor(appending: nil)
     editor = File.join(@temp_dir, "editor")
