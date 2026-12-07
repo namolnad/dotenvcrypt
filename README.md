@@ -43,6 +43,12 @@ eval "$(dotenvcrypt decrypt .env.enc)"
 
 # Generate a random key (recommended over a passphrase)
 dotenvcrypt keygen
+
+# Re-encrypt with a new key (see "Rotating the Key" below)
+dotenvcrypt rekey --new-key-file ~/new.key .env.enc
+
+# Move a file written before 0.8.0 to the current format, same key
+dotenvcrypt upgrade .env.enc
 ```
 
 ### Choosing a Key
@@ -57,6 +63,12 @@ An `.env.enc` committed to a public repository can be downloaded by anyone and
 attacked offline, with no limit on guesses. dotenvcrypt slows each guess down
 with scrypt, but a human-chosen passphrase can still fall to a dictionary
 attack; a key from `keygen` cannot be guessed.
+
+When you encrypt with a key that looks weak (shorter than 32 characters, or
+containing spaces like a passphrase), `encrypt`, `edit`, `upgrade` and `rekey`
+print a warning on stderr. `decrypt` never does, since it runs in every new
+shell. Any long key without spaces passes, including random keys from a
+password manager.
 
 ### Key Management
 
@@ -99,13 +111,50 @@ fi
 
 Since 0.8.0, dotenvcrypt writes a versioned format (`dotenvcrypt:v2:...`) that
 derives the encryption key with scrypt and a random salt. Files from earlier
-releases still decrypt as before. `dotenvcrypt edit` re-saves an older file in
-the new format, even if you make no changes, and says so on stderr. Anyone
-reading the upgraded file needs dotenvcrypt 0.8.0 or later.
+releases still decrypt as before, and stay in the old format until you
+upgrade them:
 
-Upgrading does not protect copies already committed: older versions of
-`.env.enc` stay in your Git history in the old format. If the key was a
-passphrase rather than a random key, generate a new key with
-`dotenvcrypt keygen`, re-encrypt with it, and rotate the secrets in the file.
+```bash
+dotenvcrypt upgrade .env.enc
+```
+
+`upgrade` re-encrypts with the same key, in memory, and replaces the file in
+one step. It does nothing to a file that is already current. Anyone reading
+the upgraded file needs dotenvcrypt 0.8.0 or later, so upgrade teammates and
+CI first.
+
+`dotenvcrypt edit` does not upgrade a file you leave unchanged; it points you
+to `upgrade` instead. If you do change the contents, the file is saved in the
+new format, and `edit` says so. `rekey` also upgrades.
+
+### Rotating the Key
+
+`rekey` decrypts with the current key and re-encrypts with a new one. The
+plaintext stays in memory and is never written to disk, and the file is
+replaced in one step, so it is never left half written.
+
+```bash
+# 1. Generate a new key and store it where you keep the current one
+(umask 077 && dotenvcrypt keygen > ~/new.key)   # outside the repo; or straight to 1Password
+
+# 2. Re-encrypt. The current key is found as usual (--key, DOTENVCRYPT_KEY,
+#    key files, prompt); the new key comes from a file, DOTENVCRYPT_NEW_KEY,
+#    or a prompt that asks twice.
+dotenvcrypt rekey --new-key-file ~/new.key .env.enc
+# or: DOTENVCRYPT_NEW_KEY="$(op read op://Private/dotenvcrypt-new/password)" dotenvcrypt rekey .env.enc
+
+# 3. Replace the old key wherever it is stored (key file, 1Password, CI),
+#    then delete ~/new.key
+```
+
+The new key is never accepted as a plain command-line argument, where it would
+show in the process list and your shell history. `rekey` refuses an empty new
+key or one equal to the current key.
+
+Rotating protects future commits only. Every older `.env.enc` in your Git
+history still opens with the old key, and in the old format if it predates
+0.8.0. If the old key may be exposed, or was a guessable passphrase, rotate
+the secrets inside the file too (new API keys, database passwords), not only
+the key that encrypts them.
 
 The byte layout is documented in [docs/format.md](https://github.com/namolnad/dotenvcrypt/blob/main/docs/format.md).

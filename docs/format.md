@@ -5,12 +5,12 @@ leading and trailing whitespace (a trailing newline is common after editing).
 
 The version is decided by the start of the text:
 
-| Starts with             | Version                                       |
-|-------------------------|-----------------------------------------------|
-| `dotenvcrypt:v2:`       | v2 (current, written by `encrypt` and `edit`) |
-| `dotenvcrypt:v<n>:`     | a future version: reject as unsupported       |
-| `dotenvcrypt:` anything else | malformed                                |
-| anything else           | v1 (legacy, read only)                        |
+| Starts with                  | Version                                            |
+|------------------------------|----------------------------------------------------|
+| `dotenvcrypt:v2:`            | v2 (current, written by every command that writes) |
+| `dotenvcrypt:v<n>:`          | a future version: reject as unsupported            |
+| `dotenvcrypt:` anything else | malformed                                          |
+| anything else                | v1 (legacy, read only)                             |
 
 The base64 alphabet has no `:`, so a v1 file can never be mistaken for a
 marked one.
@@ -60,9 +60,19 @@ text    = base64(iv || tag || ciphertext)    iv 12 bytes, tag 16 bytes
 key     = SHA-256(key string)
 ```
 
-AES-256-GCM with no associated data. dotenvcrypt still reads v1 and rewrites
-it as v2 on the next `edit`. New implementations only need v1 to read files
-that have not been migrated yet.
+AES-256-GCM with no associated data. dotenvcrypt still reads v1. It rewrites
+a v1 file as v2 on `upgrade`, on `rekey`, and on an `edit` that changes the
+contents; an `edit` with no changes leaves the file as it was. New
+implementations only need v1 to read files that have not been migrated yet.
+
+## Re-encrypting
+
+Upgrading (same key) and rekeying (new key) are a decrypt followed by an
+encrypt with a fresh salt and IV; nothing in the format links the new file to
+the old one. dotenvcrypt keeps the plaintext in memory and replaces the file
+with a rename of a temporary file in the same directory, so no reader sees a
+partial file. Implementations doing the same should not write the plaintext
+to disk.
 
 ## Implementing in Swift
 
