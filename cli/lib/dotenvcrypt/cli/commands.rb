@@ -150,8 +150,17 @@ module Dotenvcrypt
         end
         File.chmod(mode, temp_path)
         File.rename(temp_path, target)
+        fsync_directory(File.dirname(target))
       ensure
         File.unlink(temp_path) if temp_path && File.exist?(temp_path)
+      end
+
+      # Makes the rename itself durable. Some platforms and filesystems cannot
+      # fsync a directory; there the rename is still atomic, only not forced
+      # to disk, so those errors are ignored.
+      def fsync_directory(dir)
+        File.open(dir, File::RDONLY, &:fsync)
+      rescue Errno::EINVAL, Errno::EISDIR, Errno::EBADF, Errno::EACCES, Errno::ENOTSUP
       end
 
       # Warned once per command, and never on decrypt, which runs in every new
