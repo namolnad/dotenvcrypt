@@ -362,6 +362,8 @@ class CommandsTest < Minitest::Test
     assert_equal 1, err.scan(/looks weak/).size
     assert_match(/dotenvcrypt keygen/, err)
     assert_match(/dotenvcrypt rekey/, err)
+    assert_match(/rekey protects new copies only/, err)
+    assert_match(/ever public, also rotate the secrets inside it/, err)
   end
 
   def test_weak_key_warning_by_key_shape
@@ -427,10 +429,110 @@ class CommandsTest < Minitest::Test
     assert_match(/looks weak/, err)
   end
 
+  # --- notice about older v1 copies ----------------------------------------
+
+  HISTORY_NOTICE = /Older copies of .* are still v1/.freeze
+  STRONG_KEY = "Kq7vR2mXp9LwT4nB8sYc3HfJ6dGzA1eU5oNiV0tMbW"
+
+  def test_upgrade_of_v1_under_weak_key_prints_history_notice
+    File.write(@encrypted_file, encrypt_v1(@key, "A=1\n"))
+
+    _out, err = capture_io { @commands.upgrade_file(@encrypted_file) }
+
+    assert_match(/Upgraded/, err)
+    assert_match(HISTORY_NOTICE, err)
+    assert_match(/ever public, rotate the secrets inside it/, err)
+    assert_operator err.index("Upgraded"), :<, err.index("Older copies")
+  end
+
+  def test_upgrade_of_v1_under_strong_key_prints_no_history_notice
+    File.write(@encrypted_file, encrypt_v1(STRONG_KEY, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.upgrade_file(@encrypted_file) }
+
+    assert_match(/Upgraded/, err)
+    refute_match(HISTORY_NOTICE, err)
+    refute_match(/looks weak/, err)
+  end
+
+  def test_upgrade_of_v2_prints_no_history_notice
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+
+    _out, err = capture_io { @commands.upgrade_file(@encrypted_file) }
+
+    refute_match(HISTORY_NOTICE, err)
+  end
+
+  def test_edit_with_changes_of_v1_under_weak_key_prints_history_notice
+    File.write(@encrypted_file, encrypt_v1(@key, "A=1\n"))
+
+    _out, err = with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
+
+    assert_match(HISTORY_NOTICE, err)
+  end
+
+  def test_edit_with_changes_of_v1_under_strong_key_prints_no_history_notice
+    File.write(@encrypted_file, encrypt_v1(STRONG_KEY, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = with_editor(appending: "B=2") { capture_io { commands.edit_file(@encrypted_file) } }
+
+    assert_match(/Upgraded/, err)
+    refute_match(HISTORY_NOTICE, err)
+  end
+
+  def test_edit_with_changes_of_v2_prints_no_history_notice
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+
+    _out, err = with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
+
+    refute_match(HISTORY_NOTICE, err)
+  end
+
+  def test_rekey_of_v1_notice_follows_the_old_key
+    File.write(@encrypted_file, encrypt_v1(@key, "A=1\n"))
+    _out, err = capture_io { @commands.rekey_file(@encrypted_file, STRONG_KEY) }
+    assert_match(HISTORY_NOTICE, err, "weak old key, strong new key")
+
+    File.write(@encrypted_file, encrypt_v1(STRONG_KEY, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+    _out, err = capture_io { commands.rekey_file(@encrypted_file, "a weak new passphrase") }
+    refute_match(HISTORY_NOTICE, err, "strong old key, weak new key")
+    assert_match(/looks weak/, err)
+  end
+
+  def test_rekey_of_v2_prints_no_history_notice
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+
+    _out, err = capture_io { @commands.rekey_file(@encrypted_file, STRONG_KEY) }
+
+    refute_match(HISTORY_NOTICE, err)
+  end
+
+  def test_decrypt_of_v1_under_weak_key_prints_nothing_on_stderr
+    _out, err = capture_io do
+      Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS).decrypt_file(V1_FIXTURE)
+    end
+
+    assert_empty err
+  end
+
   private
 
   def encrypt_with(key, plaintext)
     Dotenvcrypt::Core::Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS).encrypt(plaintext)
+  end
+
+  # Writes the legacy v1 format, which the library no longer writes:
+  # base64(iv || tag || ciphertext) under SHA-256(key).
+  def encrypt_v1(key, plaintext)
+    cipher = OpenSSL::Cipher.new("aes-256-gcm")
+    cipher.encrypt
+    cipher.key = OpenSSL::Digest::SHA256.digest(key)
+    iv = cipher.random_iv
+    ciphertext = cipher.update(plaintext) + cipher.final
+    [iv + cipher.auth_tag + ciphertext].pack("m0")
   end
 
   def run_executable(env, *args)

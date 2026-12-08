@@ -133,6 +133,13 @@ CI first.
 to `upgrade` instead. If you do change the contents, the file is saved in the
 new format, and `edit` says so. `rekey` also upgrades.
 
+Upgrading protects only the new copy. Older copies (Git history, forks,
+anywhere the file was published) stay in the old format and still open with
+the old key. If that key was a passphrase or otherwise weak and the file was
+ever public, rotate the secrets inside it as well; see
+[Rotating the Key](#rotating-the-key). dotenvcrypt prints this reminder when
+it upgrades a file whose key looks weak.
+
 ### Rotating the Key
 
 `rekey` decrypts with the current key and re-encrypts with a new one. The

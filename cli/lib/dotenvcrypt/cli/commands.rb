@@ -72,7 +72,7 @@ module Dotenvcrypt
           else
             warn_if_weak_key(@key)
             atomic_write(encrypted_file, @encryptor.encrypt(updated_content))
-            warn_upgraded(encrypted_file) if legacy
+            warn_upgraded(encrypted_file, old_key: @key) if legacy
             puts "🔒 Encrypted and saved #{encrypted_file}"
           end
         rescue Dotenvcrypt::Core::InvalidFormatError => e
@@ -101,7 +101,7 @@ module Dotenvcrypt
         upgraded = @encryptor.upgrade(encrypted_content)
         warn_if_weak_key(@key)
         atomic_write(encrypted_file, upgraded)
-        warn_upgraded(encrypted_file)
+        warn_upgraded(encrypted_file, old_key: @key)
       rescue Dotenvcrypt::Core::InvalidFormatError => e
         fail_with(e.message)
       rescue Dotenvcrypt::Core::DecryptionError => e
@@ -122,7 +122,7 @@ module Dotenvcrypt
         warn_if_weak_key(new_key)
         atomic_write(encrypted_file, rekeyed)
 
-        warn_upgraded(encrypted_file) if legacy
+        warn_upgraded(encrypted_file, old_key: @key) if legacy
         puts "🔑 Re-encrypted #{encrypted_file} with the new key. The old key no longer opens it."
       rescue Dotenvcrypt::Core::InvalidFormatError => e
         fail_with(e.message)
@@ -172,7 +172,9 @@ module Dotenvcrypt
         @warned_weak_key = true
         warn '⚠️  This key looks weak (shorter than 32 characters, or a passphrase with spaces). ' \
              'Anyone with the encrypted file can guess at it offline. Generate a random key with ' \
-             '`dotenvcrypt keygen` and switch to it with `dotenvcrypt rekey`.'
+             "`dotenvcrypt keygen` and switch to it with `dotenvcrypt rekey`.\n" \
+             '   rekey protects new copies only: if this file was ever public, also rotate the ' \
+             'secrets inside it (API keys, passwords), not only the key.'
       end
 
       def warn_legacy_format(encrypted_file)
@@ -181,9 +183,18 @@ module Dotenvcrypt
              'after that it needs dotenvcrypt 0.8.0 or later to read.'
       end
 
-      def warn_upgraded(encrypted_file)
+      # old_key is the key that protected the v1 copies. Upgrading protects only
+      # the new copy, so when that key is guessable the copies already out
+      # there still are. A strong key gets no notice: v1 under a random key is
+      # not guessable either.
+      def warn_upgraded(encrypted_file, old_key:)
         warn "⬆️  Upgraded #{encrypted_file} from format v1 to v2 (scrypt key derivation). " \
              'dotenvcrypt versions before 0.8.0 cannot read v2 files.'
+        return unless Dotenvcrypt::Core::Encryptor.weak_key?(old_key)
+
+        warn "⚠️  Older copies of #{encrypted_file} (Git history, forks, anywhere it was published) are " \
+             "still v1 and open with the key that protected them, guessed at hash speed.\n" \
+             '   If it was ever public, rotate the secrets inside it (API keys, passwords), not only the key.'
       end
 
       def fail_with(message)
