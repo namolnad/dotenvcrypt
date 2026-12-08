@@ -510,6 +510,56 @@ class CommandsTest < Minitest::Test
     refute_match(HISTORY_NOTICE, err)
   end
 
+  # --- rotate advice printed once -----------------------------------------
+
+  ROTATE_ADVICE = /rotate the secrets inside it/.freeze
+
+  def test_upgrade_of_v1_under_weak_key_gives_rotate_advice_once
+    File.write(@encrypted_file, encrypt_v1(@key, "A=1\n"))
+
+    _out, err = capture_io { @commands.upgrade_file(@encrypted_file) }
+
+    assert_match(/looks weak/, err)
+    assert_match(HISTORY_NOTICE, err)
+    assert_equal 1, err.scan(ROTATE_ADVICE).size
+  end
+
+  def test_edit_with_changes_of_v1_under_weak_key_gives_rotate_advice_once
+    File.write(@encrypted_file, encrypt_v1(@key, "A=1\n"))
+
+    _out, err = with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
+
+    assert_match(/looks weak/, err)
+    assert_match(HISTORY_NOTICE, err)
+    assert_equal 1, err.scan(ROTATE_ADVICE).size
+  end
+
+  def test_rekey_of_v1_with_weak_old_and_new_keys_gives_rotate_advice_once
+    File.write(@encrypted_file, encrypt_v1(@key, "A=1\n"))
+
+    _out, err = capture_io { @commands.rekey_file(@encrypted_file, "a weak new passphrase") }
+
+    assert_match(/looks weak/, err)
+    assert_match(HISTORY_NOTICE, err)
+    assert_equal 1, err.scan(ROTATE_ADVICE).size
+  end
+
+  def test_weak_key_warning_keeps_rotate_advice_without_history_notice
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+    _out, err = with_editor(appending: "B=2") { capture_io { @commands.edit_file(@encrypted_file) } }
+    assert_match(/rekey protects new copies only/, err, "edit of a v2 file")
+
+    fresh = Dotenvcrypt::CLI::Commands.new(key: @key, scrypt_params: TEST_SCRYPT_PARAMS)
+    _out, err = capture_io { fresh.rekey_file(@encrypted_file, "a weak new passphrase") }
+    assert_match(/rekey protects new copies only/, err, "rekey of a v2 file")
+
+    File.write(@encrypted_file, encrypt_v1(STRONG_KEY, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+    _out, err = capture_io { commands.rekey_file(@encrypted_file, "a weak new passphrase") }
+    assert_match(/rekey protects new copies only/, err, "rekey of v1 under a strong old key")
+    assert_equal 1, err.scan(ROTATE_ADVICE).size
+  end
+
   def test_decrypt_of_v1_under_weak_key_prints_nothing_on_stderr
     _out, err = capture_io do
       Dotenvcrypt::CLI::Commands.new(key: V1_FIXTURE_KEY, scrypt_params: TEST_SCRYPT_PARAMS).decrypt_file(V1_FIXTURE)

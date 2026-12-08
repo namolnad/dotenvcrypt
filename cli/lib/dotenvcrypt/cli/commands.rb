@@ -70,7 +70,7 @@ module Dotenvcrypt
             puts "No changes; #{encrypted_file} left as it was"
             warn_legacy_format(encrypted_file) if legacy
           else
-            warn_if_weak_key(@key)
+            warn_if_weak_key(@key, rotate_advice: !history_notice_due?(legacy))
             atomic_write(encrypted_file, @encryptor.encrypt(updated_content))
             warn_upgraded(encrypted_file, old_key: @key) if legacy
             puts "🔒 Encrypted and saved #{encrypted_file}"
@@ -99,7 +99,7 @@ module Dotenvcrypt
         end
 
         upgraded = @encryptor.upgrade(encrypted_content)
-        warn_if_weak_key(@key)
+        warn_if_weak_key(@key, rotate_advice: !history_notice_due?(true))
         atomic_write(encrypted_file, upgraded)
         warn_upgraded(encrypted_file, old_key: @key)
       rescue Dotenvcrypt::Core::InvalidFormatError => e
@@ -119,7 +119,7 @@ module Dotenvcrypt
         encrypted_content = File.read(encrypted_file)
         legacy = Dotenvcrypt::Core::Encryptor.format_version(encrypted_content) == 1
         rekeyed = @encryptor.reencrypt(encrypted_content, new_key)
-        warn_if_weak_key(new_key)
+        warn_if_weak_key(new_key, rotate_advice: !history_notice_due?(legacy))
         atomic_write(encrypted_file, rekeyed)
 
         warn_upgraded(encrypted_file, old_key: @key) if legacy
@@ -164,17 +164,28 @@ module Dotenvcrypt
       end
 
       # Warned once per command, and never on decrypt, which runs in every new
-      # shell in the documented setup.
-      def warn_if_weak_key(key)
+      # shell in the documented setup. rotate_advice is false when the
+      # older-copies notice will follow in the same command, so the advice to
+      # rotate the secrets inside prints once.
+      def warn_if_weak_key(key, rotate_advice: true)
         return unless Dotenvcrypt::Core::Encryptor.weak_key?(key)
         return if @warned_weak_key
 
         @warned_weak_key = true
-        warn '⚠️  This key looks weak (shorter than 32 characters, or a passphrase with spaces). ' \
-             'Anyone with the encrypted file can guess at it offline. Generate a random key with ' \
-             "`dotenvcrypt keygen` and switch to it with `dotenvcrypt rekey`.\n" \
-             '   rekey protects new copies only: if this file was ever public, also rotate the ' \
-             'secrets inside it (API keys, passwords), not only the key.'
+        message = '⚠️  This key looks weak (shorter than 32 characters, or a passphrase with spaces). ' \
+                  'Anyone with the encrypted file can guess at it offline. Generate a random key with ' \
+                  '`dotenvcrypt keygen` and switch to it with `dotenvcrypt rekey`.'
+        if rotate_advice
+          message += "\n   rekey protects new copies only: if this file was ever public, also rotate the " \
+                     'secrets inside it (API keys, passwords), not only the key.'
+        end
+        warn message
+      end
+
+      # Whether warn_upgraded will print the older-copies notice: a v1 file is
+      # being upgraded and the current key, which protected it, looks weak.
+      def history_notice_due?(legacy)
+        legacy && Dotenvcrypt::Core::Encryptor.weak_key?(@key)
       end
 
       def warn_legacy_format(encrypted_file)
