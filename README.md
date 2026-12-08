@@ -11,6 +11,8 @@
 - ✅ Encrypt `.env` files into `.env.enc` for safe storage in Git.
 - ✅ Decrypt and load environment variables securely into the shell.
 - ✅ Edit encrypted `.env.enc`, then re-encrypt after saving.
+- ✅ Derive keys with scrypt, so a stolen `.env.enc` is slow to attack offline.
+- ✅ Generate strong random keys with `dotenvcrypt keygen`.
 
 ---
 
@@ -38,7 +40,35 @@ dotenvcrypt edit .env.enc
 
 # Load encrypted environment variables into your shell
 eval "$(dotenvcrypt decrypt .env.enc)"
+
+# Generate a random key (recommended over a passphrase)
+dotenvcrypt keygen
+
+# Re-encrypt with a new key (see "Rotating the Key" below)
+dotenvcrypt rekey --new-key-file ~/new.key .env.enc
+
+# Move a file written before 0.8.0 to the current format, same key
+dotenvcrypt upgrade .env.enc
 ```
+
+### Choosing a Key
+
+Use a random key from `dotenvcrypt keygen` rather than a passphrase:
+
+```bash
+dotenvcrypt keygen    # prints 64 hex characters (256 random bits)
+```
+
+An `.env.enc` committed to a public repository can be downloaded by anyone and
+attacked offline, with no limit on guesses. dotenvcrypt slows each guess down
+with scrypt, but a human-chosen passphrase can still fall to a dictionary
+attack; a key from `keygen` cannot be guessed.
+
+When you encrypt with a key that looks weak (shorter than 32 characters, or
+containing spaces like a passphrase), `encrypt`, `edit`, `upgrade` and `rekey`
+print a warning on stderr. `decrypt` never does, since it runs in every new
+shell. Any long key without spaces passes, including random keys from a
+password manager.
 
 ### Key Management
 
@@ -53,22 +83,91 @@ dotenvcrypt looks for your encryption key in these locations (in order):
 
 ### Real-World Example
 
-Add this to your shell profile (`.zshrc`, `.bashrc`, etc.) to automatically load variables:
+```bash
+# One-time setup: generate a random key and store it in 1Password. The key
+# travels through pipes as a JSON item template on stdin, never as a
+# command-line argument, where other processes could see it.
+dotenvcrypt keygen |
+  jq -R '{title: "dotenvcrypt", category: "PASSWORD",
+          fields: [{id: "password", type: "CONCEALED", purpose: "PASSWORD",
+                    label: "password", value: .}]}' |
+  op item create -
+```
+
+Then add this to your shell profile (`.zshrc`, `.bashrc`, etc.) to automatically load variables:
 
 ```bash
-# Set up encryption key (example using 1Password CLI)
-dotenvcrypt_key_path="$XDG_CONFIG_HOME/dotenvcrypt/secret.key"
-if [[ ! -f $dotenvcrypt_key_path || ! -s $dotenvcrypt_key_path ]]; then
-  mkdir -p $(dirname $dotenvcrypt_key_path)
+# Fetch the key into a file only you can read (example using 1Password CLI)
+dotenvcrypt_key_path="${XDG_CONFIG_HOME:-$HOME/.config}/dotenvcrypt/secret.key"
+if [[ ! -s $dotenvcrypt_key_path ]]; then
+  mkdir -p "$(dirname "$dotenvcrypt_key_path")"
   # Replace with your preferred key storage method
-  (op item get your-item-reference --fields password) > $dotenvcrypt_key_path
-  chmod 600 $dotenvcrypt_key_path
+  (umask 077 && op read "op://Private/dotenvcrypt/password" > "$dotenvcrypt_key_path")
 fi
 
-# Load encrypted environment variables if envcrypt is installed
+# Load encrypted environment variables if dotenvcrypt is installed
 if command -v dotenvcrypt &> /dev/null; then
   set -a  # automatically export all variables
   eval "$(dotenvcrypt decrypt $HOME/.env.enc)"
   set +a  # stop automatically exporting
 fi
 ```
+
+### Upgrading Encrypted Files
+
+Since 0.8.0, dotenvcrypt writes a versioned format (`dotenvcrypt:v2:...`) that
+derives the encryption key with scrypt and a random salt. Files from earlier
+releases still decrypt as before, and stay in the old format until you
+upgrade them:
+
+```bash
+dotenvcrypt upgrade .env.enc
+```
+
+`upgrade` re-encrypts with the same key, in memory, and replaces the file in
+one step. It does nothing to a file that is already current. Anyone reading
+the upgraded file needs dotenvcrypt 0.8.0 or later, so upgrade teammates and
+CI first.
+
+`dotenvcrypt edit` does not upgrade a file you leave unchanged; it points you
+to `upgrade` instead. If you do change the contents, the file is saved in the
+new format, and `edit` says so. `rekey` also upgrades.
+
+Upgrading protects only the new copy. Older copies (Git history, forks,
+anywhere the file was published) stay in the old format and still open with
+the old key. If that key was a passphrase or otherwise weak and the file was
+ever public, rotate the secrets inside it as well; see
+[Rotating the Key](#rotating-the-key). dotenvcrypt prints this reminder when
+it upgrades a file whose key looks weak.
+
+### Rotating the Key
+
+`rekey` decrypts with the current key and re-encrypts with a new one. The
+plaintext stays in memory and is never written to disk, and the file is
+replaced in one step, so it is never left half written.
+
+```bash
+# 1. Generate a new key and store it where you keep the current one
+(umask 077 && dotenvcrypt keygen > ~/new.key)   # outside the repo; or straight to 1Password
+
+# 2. Re-encrypt. The current key is found as usual (--key, DOTENVCRYPT_KEY,
+#    key files, prompt); the new key comes from a file, DOTENVCRYPT_NEW_KEY,
+#    or a prompt that asks twice.
+dotenvcrypt rekey --new-key-file ~/new.key .env.enc
+# or: DOTENVCRYPT_NEW_KEY="$(op read op://Private/dotenvcrypt-new/password)" dotenvcrypt rekey .env.enc
+
+# 3. Replace the old key wherever it is stored (key file, 1Password, CI),
+#    then delete ~/new.key
+```
+
+The new key is never accepted as a plain command-line argument, where it would
+show in the process list and your shell history. `rekey` refuses an empty new
+key or one equal to the current key.
+
+Rotating protects future commits only. Every older `.env.enc` in your Git
+history still opens with the old key, and in the old format if it predates
+0.8.0. If the old key may be exposed, or was a guessable passphrase, rotate
+the secrets inside the file too (new API keys, database passwords), not only
+the key that encrypts them.
+
+The byte layout is documented in [docs/format.md](https://github.com/namolnad/dotenvcrypt/blob/main/docs/format.md).

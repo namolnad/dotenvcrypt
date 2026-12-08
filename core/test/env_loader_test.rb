@@ -5,7 +5,7 @@ require "test_helper"
 class EnvLoaderTest < Minitest::Test
   def setup
     @key = "test-key"
-    @encryptor = Dotenvcrypt::Core::Encryptor.new(@key)
+    @encryptor = Dotenvcrypt::Core::Encryptor.new(@key, scrypt_params: TEST_SCRYPT_PARAMS)
     @temp_file = Tempfile.new(['test', '.env.enc'])
 
     # Store original ENV values to restore later
