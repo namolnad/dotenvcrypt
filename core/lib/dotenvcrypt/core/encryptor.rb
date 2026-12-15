@@ -15,16 +15,28 @@ module Dotenvcrypt
     # A single hash makes a passphrase-derived key cheap to guess offline.
     #
     # v2 (written by #encrypt): "dotenvcrypt:v2:" followed by
-    # base64(header || iv || tag || ciphertext). The header carries the scrypt
-    # parameters and a random salt, and the key is scrypt(key string). The
-    # prefix and header are GCM associated data, so altering either fails
-    # authentication.
+    # base64(header || iv || tag || ciphertext). The header names the key
+    # derivation and carries its parameters and a random salt. A key from
+    # .generate_key is derived with HKDF-SHA256, since it is already random;
+    # any other key with scrypt, which slows guessing. The prefix and header
+    # are GCM associated data, so altering either fails authentication.
     class Encryptor
       FORMAT_MARKER = 'dotenvcrypt:'
       V2_PREFIX = "#{FORMAT_MARKER}v2:"
       VERSION_PATTERN = /\A#{Regexp.escape(FORMAT_MARKER)}v(\d+):/.freeze
 
       KDF_SCRYPT = 1
+      KDF_HKDF_SHA256 = 2
+
+      # Binds HKDF output to this format, so the same key used elsewhere with
+      # HKDF and the same salt would not give the same AES key.
+      HKDF_INFO = 'dotenvcrypt:v2:hkdf-sha256'
+
+      # Keys from .generate_key carry this prefix. Only a key matching
+      # MARKED_KEY_PATTERN exactly gets the fast derivation; the prefix alone
+      # is not enough.
+      MARKED_KEY_PREFIX = 'dck1_'
+      MARKED_KEY_PATTERN = /\Adck1_\h{64}\z/.freeze
 
       # N = 2**16, r = 8, p = 1 uses 64 MiB. Kept modest because decrypt runs
       # on every shell startup in the documented setup; the parameters are
@@ -57,10 +69,26 @@ module Dotenvcrypt
       # characters from even a small alphabet are beyond offline guessing.
       MIN_STRONG_KEY_LENGTH = 32
 
-      # A random 256-bit key to use instead of a passphrase. Hex, so it has no
-      # characters that a shell quotes or a terminal treats as a word break.
+      # A random 256-bit key to use instead of a passphrase: "dck1_" and 64
+      # hex digits. Hex, so it has no characters that a shell quotes or a
+      # terminal treats as a word break. The prefix marks it for the fast
+      # derivation.
       def self.generate_key
-        OpenSSL::Random.random_bytes(GENERATED_KEY_BYTES).unpack1('H*')
+        MARKED_KEY_PREFIX + OpenSSL::Random.random_bytes(GENERATED_KEY_BYTES).unpack1('H*')
+      end
+
+      # Whether #encrypt derives this key with HKDF rather than scrypt. HKDF
+      # adds no work per guess, so this is safe only for a key that is random,
+      # as .generate_key's are; the shape cannot prove that.
+      def self.marked_key?(key)
+        MARKED_KEY_PATTERN.match?(key.to_s)
+      end
+
+      # A key with the keygen prefix but the wrong shape: probably a damaged
+      # copy of a generated key. It is derived with scrypt like any other key.
+      def self.malformed_marked_key?(key)
+        text = key.to_s
+        text.start_with?(MARKED_KEY_PREFIX) && !marked_key?(text)
       end
 
       # Whether a key looks guessable: short, or containing whitespace, which
@@ -104,13 +132,19 @@ module Dotenvcrypt
       def encrypt(data)
         raise EncryptionError, 'Encryption key is empty' if encryption_key.nil? || encryption_key.empty?
 
-        params = scrypt_params
         salt = OpenSSL::Random.random_bytes(SALT_SIZE)
-        header = [KDF_SCRYPT, params[:log2_n], params[:r], params[:p]].pack('C4') + salt
+        if self.class.marked_key?(encryption_key)
+          header = [KDF_HKDF_SHA256, 0, 0, 0].pack('C4') + salt
+          key = hkdf(salt)
+        else
+          params = scrypt_params
+          header = [KDF_SCRYPT, params[:log2_n], params[:r], params[:p]].pack('C4') + salt
+          key = scrypt(salt, params)
+        end
 
         cipher = OpenSSL::Cipher.new('aes-256-gcm')
         cipher.encrypt
-        cipher.key = scrypt(salt, params)
+        cipher.key = key
         iv = cipher.random_iv
         cipher.auth_data = V2_PREFIX + header
 
@@ -181,17 +215,7 @@ module Dotenvcrypt
         end
 
         header = data.byteslice(0, V2_HEADER_SIZE)
-        kdf_id, log2_n, r, p = header.unpack('C4')
-        salt = header.byteslice(4, SALT_SIZE)
-        unless kdf_id == KDF_SCRYPT
-          raise InvalidFormatError, "Malformed v2 file: unknown key derivation function id #{kdf_id}"
-        end
-
-        params = { log2_n: log2_n, r: r, p: p }
-        unless scrypt_params_in_range?(params)
-          raise InvalidFormatError,
-                "Malformed v2 file: scrypt parameters out of range (log2 N=#{log2_n}, r=#{r}, p=#{p})"
-        end
+        key = derive_v2_key(header)
 
         iv = data.byteslice(V2_HEADER_SIZE, IV_SIZE)
         auth_tag = data.byteslice(V2_HEADER_SIZE + IV_SIZE, AUTH_TAG_SIZE)
@@ -199,7 +223,7 @@ module Dotenvcrypt
 
         cipher = OpenSSL::Cipher.new('aes-256-gcm')
         cipher.decrypt
-        cipher.key = scrypt(salt, params)
+        cipher.key = key
         cipher.iv = iv
         cipher.auth_tag = auth_tag
         cipher.auth_data = V2_PREFIX + header
@@ -207,6 +231,30 @@ module Dotenvcrypt
         cipher.update(ciphertext) + cipher.final
       rescue OpenSSL::Cipher::CipherError
         raise DecryptionError, 'Invalid key, corrupted file, or tampering detected'
+      end
+
+      # The AES key for a v2 header. Follows the header's KDF id, never the
+      # shape of the key, so a file always opens the way it was written.
+      def derive_v2_key(header)
+        kdf_id, b1, b2, b3 = header.unpack('C4')
+        salt = header.byteslice(4, SALT_SIZE)
+
+        case kdf_id
+        when KDF_SCRYPT
+          params = { log2_n: b1, r: b2, p: b3 }
+          unless scrypt_params_in_range?(params)
+            raise InvalidFormatError,
+                  "Malformed v2 file: scrypt parameters out of range (log2 N=#{b1}, r=#{b2}, p=#{b3})"
+          end
+          scrypt(salt, params)
+        when KDF_HKDF_SHA256
+          unless [b1, b2, b3].all?(&:zero?)
+            raise InvalidFormatError, 'Malformed v2 file: HKDF takes no parameters, but the header has some'
+          end
+          hkdf(salt)
+        else
+          raise InvalidFormatError, "Malformed v2 file: unknown key derivation function id #{kdf_id}"
+        end
       end
 
       def scrypt_params_in_range?(params)
@@ -229,6 +277,10 @@ module Dotenvcrypt
           p: params[:p],
           length: KEY_SIZE
         )
+      end
+
+      def hkdf(salt)
+        OpenSSL::KDF.hkdf(encryption_key, salt: salt, info: HKDF_INFO, length: KEY_SIZE, hash: 'SHA256')
       end
 
       def decode_base64(text)

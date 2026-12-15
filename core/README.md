@@ -37,7 +37,11 @@ For more control, you can use the Encryptor class directly:
 ```ruby
 require 'dotenvcrypt-core'
 
-# Generate a random key once and store it somewhere safe
+# Generate a random key once and store it somewhere safe. It looks like
+# "dck1_" followed by 64 hex digits, and it is derived with HKDF-SHA256, which
+# is fast. Any other key is derived with scrypt, which is slow on purpose.
+# A hand-made "dck1_" key also gets HKDF and no slowing down, so it is only as
+# strong as its randomness: use generate_key's output.
 key = Dotenvcrypt::Core::Encryptor.generate_key
 
 # Create an encryptor with your secret key
@@ -74,7 +78,15 @@ upgraded = encryptor.upgrade(File.read('.env.enc'))
 # Whether a key looks guessable: shorter than 32 characters or containing
 # whitespace. A heuristic for warnings, not a strength measure.
 Dotenvcrypt::Core::Encryptor.weak_key?(key)
+
+# Whether encrypt uses HKDF for this key (exactly "dck1_" + 64 hex), and
+# whether it has the "dck1_" prefix without that shape (it then uses scrypt).
+Dotenvcrypt::Core::Encryptor.marked_key?(key)
+Dotenvcrypt::Core::Encryptor.malformed_marked_key?(key)
 ```
+
+Decrypting follows the key derivation named in the file, not the shape of the
+key, so `rekey` between a keygen key and any other key works both ways.
 
 `Encryptor.new(key, scrypt_params: { log2_n:, r:, p: })` sets the scrypt cost
 written into new files (default `log2_n: 16, r: 8, p: 1`). Decrypting always
@@ -105,6 +117,7 @@ Available exceptions:
 
 - **AES-256-GCM encryption** - Industry-standard authenticated encryption
 - **scrypt key derivation** - Slows offline guessing of the key, with parameters stored in each file
+- **Fast path for generated keys** - Keys from `Encryptor.generate_key` (`dck1_` + 64 hex) use HKDF-SHA256
 - **Pure Ruby** - No external dependencies beyond Ruby's standard library
 - **Exception-based error handling** - Integrate cleanly into your application
 - **Dotenv-compatible** - Works with standard .env file format
@@ -112,7 +125,7 @@ Available exceptions:
 ## Security
 
 - Uses AES-256 in GCM (Galois/Counter Mode) for authenticated encryption
-- Derives the encryption key from your key with scrypt and a random per-file salt
+- Derives the encryption key from your key with scrypt and a random per-file salt, or with HKDF-SHA256 for a random key from `keygen` (`dck1_...`)
 - Generates a secure random initialization vector (IV) for each encryption
 - Detects tampering with the ciphertext, the format version or the key derivation parameters
 - Still reads files from before 0.8.0, whose keys were a single SHA-256 hash (`Encryptor#upgrade` or `dotenvcrypt upgrade` moves them to the current format)

@@ -10,6 +10,7 @@ class EncryptorFormatTest < Minitest::Test
   FIXTURE_PLAINTEXT = "DATABASE_URL=postgres://localhost/fixture\nAPI_KEY=fixture-not-a-secret\n"
   V1_FIXTURE_KEY = "v1-fixture-throwaway-key"
   V2_FIXTURE_KEY = "v2-fixture-throwaway-key"
+  V2_HKDF_FIXTURE_KEY = "dck1_a12837dbdcdf8c53017ca93d7f640b3dfd2f5f9f1fa612c1c6cebca4d051cabd"
 
   def setup
     @key = "throwaway-test-key"
@@ -266,11 +267,12 @@ class EncryptorFormatTest < Minitest::Test
     refute Encryptor.weak_key?(Encryptor.generate_key)
   end
 
-  def test_generate_key_is_64_hex_chars_and_random
+  def test_generate_key_is_marked_lowercase_hex_and_random
     a = Encryptor.generate_key
     b = Encryptor.generate_key
 
-    assert_match(/\A[0-9a-f]{64}\z/, a)
+    assert_match(/\Adck1_[0-9a-f]{64}\z/, a)
+    assert Encryptor.marked_key?(a)
     refute_equal a, b
   end
 
@@ -279,6 +281,146 @@ class EncryptorFormatTest < Minitest::Test
     encryptor = Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS)
 
     assert_equal "A=1", encryptor.decrypt(encryptor.encrypt("A=1"))
+  end
+
+  # --- HKDF for marked keys ----------------------------------------------
+
+  OLD_KEYGEN_KEY = "a1b2c3d4" * 8
+
+  def test_marked_and_malformed_marked_keys
+    assert Encryptor.marked_key?("dck1_" + "ab" * 32)
+    assert Encryptor.marked_key?("dck1_" + "AB" * 32)
+    refute Encryptor.marked_key?(OLD_KEYGEN_KEY)
+    refute Encryptor.marked_key?(SecureRandom.alphanumeric(52))
+
+    ["dck1_" + "ab" * 31, "dck1_" + "ab" * 33, "dck1_" + "zz" * 32, "dck1_" + "ab" * 32 + "\n"].each do |key|
+      refute Encryptor.marked_key?(key), key.inspect
+      assert Encryptor.malformed_marked_key?(key), key.inspect
+    end
+    refute Encryptor.malformed_marked_key?(OLD_KEYGEN_KEY)
+    refute Encryptor.malformed_marked_key?(Encryptor.generate_key)
+  end
+
+  def test_marked_key_writes_hkdf_with_zero_params
+    key = Encryptor.generate_key
+    encryptor = Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS)
+    encrypted = encryptor.encrypt("A=1")
+
+    assert_equal [Encryptor::KDF_HKDF_SHA256, 0, 0, 0], decode(encrypted).byteslice(0, 4).unpack("C4")
+    assert_equal "A=1", encryptor.decrypt(encrypted)
+  end
+
+  def test_other_keys_write_scrypt
+    [@key, OLD_KEYGEN_KEY, SecureRandom.alphanumeric(52), "dck1_" + "ab" * 31].each do |key|
+      encrypted = Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS).encrypt("A=1")
+
+      assert_equal Encryptor::KDF_SCRYPT, decode(encrypted).getbyte(0), key
+      assert_equal "A=1", Encryptor.new(key).decrypt(encrypted)
+    end
+  end
+
+  def test_wrong_key_fails_for_hkdf_files
+    encrypted = Encryptor.new(Encryptor.generate_key).encrypt("A=1")
+
+    [Encryptor.generate_key, @key].each do |wrong|
+      assert_raises(Dotenvcrypt::Core::DecryptionError) { Encryptor.new(wrong).decrypt(encrypted) }
+    end
+  end
+
+  # Decrypt follows the header, not the key's shape. A marked key that
+  # opened its file with scrypt would fail here if decrypt went by shape.
+  def test_scrypt_file_under_marked_key_decrypts_with_scrypt
+    key = Encryptor.generate_key
+    salt = OpenSSL::Random.random_bytes(16)
+    header = [Encryptor::KDF_SCRYPT, 10, 8, 1].pack("C4") + salt
+    aes_key = OpenSSL::KDF.scrypt(key, salt: salt, N: 2**10, r: 8, p: 1, length: 32)
+
+    assert_equal "A=1", Encryptor.new(key).decrypt(gcm_seal(aes_key, header, "A=1"))
+  end
+
+  def test_hkdf_file_under_unmarked_key_decrypts_with_hkdf
+    key = OLD_KEYGEN_KEY
+    salt = OpenSSL::Random.random_bytes(16)
+    header = [Encryptor::KDF_HKDF_SHA256, 0, 0, 0].pack("C4") + salt
+    aes_key = OpenSSL::KDF.hkdf(key, salt: salt, info: "dotenvcrypt:v2:hkdf-sha256", length: 32, hash: "SHA256")
+
+    assert_equal "A=1", Encryptor.new(key).decrypt(gcm_seal(aes_key, header, "A=1"))
+  end
+
+  def test_kdf_id_tamper_fails_authentication_both_ways
+    scrypt_file = decode(@encryptor.encrypt("A=1"))
+    scrypt_file.setbyte(0, Encryptor::KDF_HKDF_SHA256)
+    [1, 2, 3].each { |i| scrypt_file.setbyte(i, 0) }
+    assert_raises(Dotenvcrypt::Core::DecryptionError) { @encryptor.decrypt(encode(scrypt_file)) }
+
+    key = Encryptor.generate_key
+    hkdf_file = decode(Encryptor.new(key).encrypt("A=1"))
+    hkdf_file.setbyte(0, Encryptor::KDF_SCRYPT)
+    hkdf_file.setbyte(1, 10)
+    hkdf_file.setbyte(2, 8)
+    hkdf_file.setbyte(3, 1)
+    error = assert_raises(Dotenvcrypt::Core::DecryptionError) { Encryptor.new(key).decrypt(encode(hkdf_file)) }
+    refute_kind_of Dotenvcrypt::Core::InvalidFormatError, error
+  end
+
+  def test_hkdf_with_nonzero_params_rejected
+    key = Encryptor.generate_key
+    [1, 2, 3].each do |index|
+      data = decode(Encryptor.new(key).encrypt("A=1"))
+      data.setbyte(index, 1)
+
+      error = assert_raises(Dotenvcrypt::Core::InvalidFormatError) { Encryptor.new(key).decrypt(encode(data)) }
+      assert_match(/HKDF takes no parameters/, error.message)
+    end
+  end
+
+  def test_decrypts_v2_hkdf_fixture
+    v2 = File.read(File.join(FIXTURES, "v2-hkdf.env.enc"))
+
+    assert_equal [Encryptor::KDF_HKDF_SHA256, 0, 0, 0], decode(v2.strip).byteslice(0, 4).unpack("C4")
+    assert_equal FIXTURE_PLAINTEXT, Encryptor.new(V2_HKDF_FIXTURE_KEY).decrypt(v2)
+  end
+
+  def test_reencrypt_between_scrypt_and_hkdf_both_ways
+    marked = Encryptor.generate_key
+    scrypt_file = @encryptor.encrypt("A=1")
+
+    hkdf_file = @encryptor.reencrypt(scrypt_file, marked)
+    assert_equal Encryptor::KDF_HKDF_SHA256, decode(hkdf_file).getbyte(0)
+    assert_equal "A=1", Encryptor.new(marked).decrypt(hkdf_file)
+
+    back = Encryptor.new(marked, scrypt_params: TEST_SCRYPT_PARAMS).reencrypt(hkdf_file, @key)
+    assert_equal Encryptor::KDF_SCRYPT, decode(back).getbyte(0)
+    assert_equal "A=1", @encryptor.decrypt(back)
+  end
+
+  def test_upgrade_of_v1_under_marked_key_writes_hkdf
+    key = Encryptor.generate_key
+    cipher = OpenSSL::Cipher.new("aes-256-gcm").encrypt
+    cipher.key = OpenSSL::Digest::SHA256.digest(key)
+    iv = cipher.random_iv
+    ciphertext = cipher.update("A=1") + cipher.final
+    v1 = [iv + cipher.auth_tag + ciphertext].pack("m0")
+
+    upgraded = Encryptor.new(key).upgrade(v1)
+
+    assert_equal Encryptor::KDF_HKDF_SHA256, decode(upgraded).getbyte(0)
+    assert_equal "A=1", Encryptor.new(key).decrypt(upgraded)
+  end
+
+  # RFC 5869 appendix A.1, the SHA-256 test case, through the same OpenSSL
+  # call the HKDF derivation uses.
+  def test_hkdf_matches_rfc5869_vector
+    okm = OpenSSL::KDF.hkdf(
+      ["0b" * 22].pack("H*"),
+      salt: ["000102030405060708090a0b0c"].pack("H*"),
+      info: ["f0f1f2f3f4f5f6f7f8f9"].pack("H*"),
+      length: 42,
+      hash: "SHA256"
+    )
+
+    assert_equal "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+                 okm.unpack1("H*")
   end
 
   private
@@ -315,5 +457,17 @@ class EncryptorFormatTest < Minitest::Test
     cipher.auth_tag = tag
     cipher.auth_data = aad
     cipher.update(ciphertext) + cipher.final
+  end
+
+  # Builds a v2 payload by hand from an already derived AES key, per
+  # docs/format.md, so a test can pair any header with any derivation.
+  def gcm_seal(aes_key, header, plaintext)
+    cipher = OpenSSL::Cipher.new("aes-256-gcm")
+    cipher.encrypt
+    cipher.key = aes_key
+    iv = cipher.random_iv
+    cipher.auth_data = "dotenvcrypt:v2:" + header
+    ciphertext = cipher.update(plaintext) + cipher.final
+    encode(header + iv + cipher.auth_tag + ciphertext)
   end
 end
