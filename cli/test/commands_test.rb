@@ -199,7 +199,7 @@ class CommandsTest < Minitest::Test
     first, = capture_io { Dotenvcrypt::CLI::Commands.keygen }
     second, = capture_io { Dotenvcrypt::CLI::Commands.keygen }
 
-    assert_match(/\A[0-9a-f]{64}\n\z/, first)
+    assert_match(/\Adck1_[0-9a-f]{64}\n\z/, first)
     refute_equal first, second
   end
 
@@ -212,7 +212,7 @@ class CommandsTest < Minitest::Test
                                       chdir: @temp_dir, stdin_data: "")
 
     assert status.success?, err
-    assert_match(/\A[0-9a-f]{64}\n\z/, out)
+    assert_match(/\Adck1_[0-9a-f]{64}\n\z/, out)
   end
 
   # --- upgrade -----------------------------------------------------------
@@ -568,7 +568,67 @@ class CommandsTest < Minitest::Test
     assert_empty err
   end
 
+  # --- keygen keys and HKDF --------------------------------------------------
+
+  MALFORMED_MARKED_KEY = "dck1_" + "ab" * 31
+
+  def test_encrypt_with_keygen_key_writes_hkdf_and_warns_nothing
+    File.write(@unencrypted_file, "A=1")
+    key = Dotenvcrypt::Core::Encryptor.generate_key
+    commands = Dotenvcrypt::CLI::Commands.new(key: key, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.encrypt_file(@unencrypted_file, @encrypted_file) }
+
+    assert_empty err
+    assert_equal Dotenvcrypt::Core::Encryptor::KDF_HKDF_SHA256, kdf_id_of(File.read(@encrypted_file))
+  end
+
+  def test_malformed_keygen_key_falls_back_to_scrypt_and_warns_once
+    File.write(@unencrypted_file, "A=1")
+    commands = Dotenvcrypt::CLI::Commands.new(key: MALFORMED_MARKED_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.encrypt_file(@unencrypted_file, @encrypted_file) }
+
+    assert_equal 1, err.scan(/not a valid `dotenvcrypt keygen` key/).size
+    refute_match(/looks weak/, err)
+    assert_equal Dotenvcrypt::Core::Encryptor::KDF_SCRYPT, kdf_id_of(File.read(@encrypted_file))
+    assert_equal "A=1", Dotenvcrypt::Core::Encryptor.new(MALFORMED_MARKED_KEY).decrypt(File.read(@encrypted_file))
+  end
+
+  def test_malformed_keygen_key_warning_on_rekey_and_never_on_decrypt
+    File.write(@encrypted_file, encrypt_with(@key, "A=1\n"))
+
+    _out, err = capture_io { @commands.rekey_file(@encrypted_file, MALFORMED_MARKED_KEY) }
+    assert_match(/not a valid `dotenvcrypt keygen` key/, err)
+
+    commands = Dotenvcrypt::CLI::Commands.new(key: MALFORMED_MARKED_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+    _out, err = capture_io { commands.decrypt_file(@encrypted_file) }
+    assert_empty err
+  end
+
+  def test_rekey_and_upgrade_move_between_scrypt_and_hkdf
+    marked = Dotenvcrypt::Core::Encryptor.generate_key
+    File.write(@encrypted_file, encrypt_with(STRONG_KEY, "A=1\n"))
+    strong = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    capture_io { strong.rekey_file(@encrypted_file, marked) }
+    assert_equal Dotenvcrypt::Core::Encryptor::KDF_HKDF_SHA256, kdf_id_of(File.read(@encrypted_file))
+
+    capture_io { Dotenvcrypt::CLI::Commands.new(key: marked, scrypt_params: TEST_SCRYPT_PARAMS).rekey_file(@encrypted_file, STRONG_KEY) }
+    assert_equal Dotenvcrypt::Core::Encryptor::KDF_SCRYPT, kdf_id_of(File.read(@encrypted_file))
+    assert_equal "A=1\n", Dotenvcrypt::Core::Encryptor.new(STRONG_KEY).decrypt(File.read(@encrypted_file))
+
+    File.write(@encrypted_file, encrypt_v1(marked, "A=1\n"))
+    _out, err = capture_io { Dotenvcrypt::CLI::Commands.new(key: marked, scrypt_params: TEST_SCRYPT_PARAMS).upgrade_file(@encrypted_file) }
+    assert_equal Dotenvcrypt::Core::Encryptor::KDF_HKDF_SHA256, kdf_id_of(File.read(@encrypted_file))
+    refute_match(HISTORY_NOTICE, err)
+  end
+
   private
+
+  def kdf_id_of(encrypted)
+    encrypted.strip.delete_prefix("dotenvcrypt:v2:").unpack1("m0").getbyte(0)
+  end
 
   def encrypt_with(key, plaintext)
     Dotenvcrypt::Core::Encryptor.new(key, scrypt_params: TEST_SCRYPT_PARAMS).encrypt(plaintext)

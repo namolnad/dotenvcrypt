@@ -23,7 +23,7 @@ module Dotenvcrypt
       def encrypt_file(unencrypted_file, encrypted_file)
         fail_with("File not found: #{unencrypted_file}") unless File.exist?(unencrypted_file)
 
-        warn_if_weak_key(@key)
+        warn_about_key(@key)
         encrypted_data = @encryptor.encrypt(File.read(unencrypted_file))
         File.write(encrypted_file, encrypted_data)
 
@@ -70,7 +70,7 @@ module Dotenvcrypt
             puts "No changes; #{encrypted_file} left as it was"
             warn_legacy_format(encrypted_file) if legacy
           else
-            warn_if_weak_key(@key, rotate_advice: !history_notice_due?(legacy))
+            warn_about_key(@key, rotate_advice: !history_notice_due?(legacy))
             atomic_write(encrypted_file, @encryptor.encrypt(updated_content))
             warn_upgraded(encrypted_file, old_key: @key) if legacy
             puts "🔒 Encrypted and saved #{encrypted_file}"
@@ -99,7 +99,7 @@ module Dotenvcrypt
         end
 
         upgraded = @encryptor.upgrade(encrypted_content)
-        warn_if_weak_key(@key, rotate_advice: !history_notice_due?(true))
+        warn_about_key(@key, rotate_advice: !history_notice_due?(true))
         atomic_write(encrypted_file, upgraded)
         warn_upgraded(encrypted_file, old_key: @key)
       rescue Dotenvcrypt::Core::InvalidFormatError => e
@@ -119,7 +119,7 @@ module Dotenvcrypt
         encrypted_content = File.read(encrypted_file)
         legacy = Dotenvcrypt::Core::Encryptor.format_version(encrypted_content) == 1
         rekeyed = @encryptor.reencrypt(encrypted_content, new_key)
-        warn_if_weak_key(new_key, rotate_advice: !history_notice_due?(legacy))
+        warn_about_key(new_key, rotate_advice: !history_notice_due?(legacy))
         atomic_write(encrypted_file, rekeyed)
 
         warn_upgraded(encrypted_file, old_key: @key) if legacy
@@ -163,10 +163,30 @@ module Dotenvcrypt
       rescue Errno::EINVAL, Errno::EISDIR, Errno::EBADF, Errno::EACCES, Errno::ENOTSUP
       end
 
-      # Warned once per command, and never on decrypt, which runs in every new
-      # shell in the documented setup. rotate_advice is false when the
-      # older-copies notice will follow in the same command, so the advice to
-      # rotate the secrets inside prints once.
+      # Warnings about the key a file is about to be encrypted under. Never
+      # called on decrypt, which runs in every new shell in the documented
+      # setup.
+      def warn_about_key(key, rotate_advice: true)
+        warn_if_malformed_marked_key(key)
+        warn_if_weak_key(key, rotate_advice: rotate_advice)
+      end
+
+      # A key with keygen's prefix but not its shape is encrypted with scrypt,
+      # not the fast derivation; most likely it was truncated or mistyped when
+      # copied. Warned once per command.
+      def warn_if_malformed_marked_key(key)
+        return unless Dotenvcrypt::Core::Encryptor.malformed_marked_key?(key)
+        return if @warned_malformed_key
+
+        @warned_malformed_key = true
+        warn '⚠️  This key starts with `dck1_` but is not a valid `dotenvcrypt keygen` key ' \
+             '(that is `dck1_` and 64 hex digits). It is encrypted with the slower scrypt derivation ' \
+             'instead. Check that it was copied in full.'
+      end
+
+      # Warned once per command. rotate_advice is false when the older-copies
+      # notice will follow in the same command, so the advice to rotate the
+      # secrets inside prints once.
       def warn_if_weak_key(key, rotate_advice: true)
         return unless Dotenvcrypt::Core::Encryptor.weak_key?(key)
         return if @warned_weak_key
