@@ -65,13 +65,23 @@ dotenvcrypt upgrade .env.enc
 Use a random key from `dotenvcrypt keygen` rather than a passphrase:
 
 ```bash
-dotenvcrypt keygen    # prints 64 hex characters (256 random bits)
+dotenvcrypt keygen    # prints dck1_ and 64 hex characters (256 random bits)
 ```
 
 An `.env.enc` committed to a public repository can be downloaded by anyone and
 attacked offline, with no limit on guesses. dotenvcrypt slows each guess down
 with scrypt, but a human-chosen passphrase can still fall to a dictionary
 attack; a key from `keygen` cannot be guessed.
+
+Keys from `keygen` also decrypt fast. A key of exactly that shape (`dck1_`
+followed by 64 hex digits) is derived with HKDF instead of scrypt: it is
+already random, so slowing each guess down adds nothing, and shell startup
+skips scrypt's work. That makes the `dck1_` prefix a promise that the key is
+random. A hand-made `dck1_` key gets no slowing down at all and is only as
+strong as its randomness, so only ever use keys that `keygen` printed. Any
+other key, including 64-hex keys from earlier releases, keeps scrypt. A key
+that starts with `dck1_` but has the wrong shape (for example, cut short when
+copied) also keeps scrypt, and dotenvcrypt warns about it.
 
 When you encrypt with a key that looks weak (shorter than 32 characters, or
 containing spaces like a passphrase), `encrypt`, `edit`, `upgrade` and `rekey`
@@ -173,6 +183,9 @@ The new key is never accepted as a plain command-line argument, where it would
 show in the process list and your shell history. `rekey` refuses an empty new
 key or one equal to the current key.
 
+Rekeying to a key from `keygen` also gets you the fast derivation, so
+`decrypt` at shell startup no longer runs scrypt.
+
 Rotating protects future commits only. Every older `.env.enc` in your Git
 history still opens with the old key, and in the old format if it predates
 0.8.0. If the old key may be exposed, or was a guessable passphrase, rotate
@@ -204,7 +217,7 @@ For more advanced library usage, see the [dotenvcrypt-core](https://github.com/n
 ## Security
 
 - Uses AES-256 in GCM (Galois/Counter Mode) for authenticated encryption
-- Derives the encryption key from your key with scrypt and a random per-file salt
+- Derives the encryption key from your key with scrypt and a random per-file salt, or with HKDF-SHA256 for a random key from `keygen` (`dck1_...`)
 - Generates a secure random initialization vector (IV) for each encryption
 - Detects tampering with the ciphertext, the format version or the key derivation parameters
 - Still reads files from before 0.8.0, whose keys were a single SHA-256 hash (see [Upgrading Encrypted Files](#upgrading-encrypted-files))
