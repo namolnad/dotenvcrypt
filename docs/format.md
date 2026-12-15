@@ -52,8 +52,13 @@ KDF id between 1 and 2, makes authentication fail, the same as a wrong key.
 
 dotenvcrypt writes kdf 2 only for a key that matches `^dck1_[0-9a-fA-F]{64}$`
 exactly: the shape `dotenvcrypt keygen` prints, `dck1_` and 32 random bytes in
-lowercase hex. Such a key already carries 256 random bits, so slowing each
-guess down adds nothing, and HKDF keeps decrypting fast. HKDF does no work per
+lowercase hex. The hex digits are matched case-insensitively, so uppercase hex
+also selects kdf 2 (keygen prints lowercase), while the `dck1_` prefix itself
+is case-sensitive (`DCK1_...` gets kdf 1), and the whole string must match with
+nothing before or after it, not even a newline. Other implementations, such as
+Switchyard, must choose the KDF with exactly the same rule, or the same key
+would be written differently by each. Such a key already carries 256 random
+bits, so slowing each guess down adds nothing, and HKDF keeps decrypting fast. HKDF does no work per
 guess, so a hand-made `dck1_` key is only as strong as its randomness: the
 prefix is a promise that the key came from keygen, and nothing checks it.
 
