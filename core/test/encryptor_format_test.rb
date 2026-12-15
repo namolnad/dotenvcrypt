@@ -363,6 +363,13 @@ class EncryptorFormatTest < Minitest::Test
     refute_kind_of Dotenvcrypt::Core::InvalidFormatError, error
   end
 
+  def test_kdf_id_reads_the_header
+    assert_equal Encryptor::KDF_SCRYPT, Encryptor.kdf_id(@encryptor.encrypt("A=1"))
+    assert_equal Encryptor::KDF_HKDF_SHA256, Encryptor.kdf_id(Encryptor.new(Encryptor.generate_key).encrypt("A=1") + "\n")
+    assert_nil Encryptor.kdf_id(File.read(File.join(FIXTURES, "v1.env.enc")))
+    assert_raises(Dotenvcrypt::Core::InvalidFormatError) { Encryptor.kdf_id("dotenvcrypt:v2:" + ["short"].pack("m0")) }
+  end
+
   def test_hkdf_with_nonzero_params_rejected
     key = Encryptor.generate_key
     [1, 2, 3].each do |index|

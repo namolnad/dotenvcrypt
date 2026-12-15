@@ -8,6 +8,11 @@ module Dotenvcrypt
     class Commands
       CURRENT_FORMAT_VERSION = 2
 
+      KDF_NAMES = {
+        Dotenvcrypt::Core::Encryptor::KDF_SCRYPT => 'scrypt',
+        Dotenvcrypt::Core::Encryptor::KDF_HKDF_SHA256 => 'HKDF-SHA256'
+      }.freeze
+
       # Print a new random key. Needs no existing key, so it is a class method.
       def self.keygen
         puts Dotenvcrypt::Core::Encryptor.generate_key
@@ -71,8 +76,9 @@ module Dotenvcrypt
             warn_legacy_format(encrypted_file) if legacy
           else
             warn_about_key(@key, rotate_advice: !history_notice_due?(legacy))
-            atomic_write(encrypted_file, @encryptor.encrypt(updated_content))
-            warn_upgraded(encrypted_file, old_key: @key) if legacy
+            written = @encryptor.encrypt(updated_content)
+            atomic_write(encrypted_file, written)
+            warn_upgraded(encrypted_file, old_key: @key, written: written) if legacy
             puts "🔒 Encrypted and saved #{encrypted_file}"
           end
         rescue Dotenvcrypt::Core::InvalidFormatError => e
@@ -101,7 +107,7 @@ module Dotenvcrypt
         upgraded = @encryptor.upgrade(encrypted_content)
         warn_about_key(@key, rotate_advice: !history_notice_due?(true))
         atomic_write(encrypted_file, upgraded)
-        warn_upgraded(encrypted_file, old_key: @key)
+        warn_upgraded(encrypted_file, old_key: @key, written: upgraded)
       rescue Dotenvcrypt::Core::InvalidFormatError => e
         fail_with(e.message)
       rescue Dotenvcrypt::Core::DecryptionError => e
@@ -122,7 +128,7 @@ module Dotenvcrypt
         warn_about_key(new_key, rotate_advice: !history_notice_due?(legacy))
         atomic_write(encrypted_file, rekeyed)
 
-        warn_upgraded(encrypted_file, old_key: @key) if legacy
+        warn_upgraded(encrypted_file, old_key: @key, written: rekeyed) if legacy
         puts "🔑 Re-encrypted #{encrypted_file} with the new key. The old key no longer opens it."
       rescue Dotenvcrypt::Core::InvalidFormatError => e
         fail_with(e.message)
@@ -217,15 +223,21 @@ module Dotenvcrypt
       # old_key is the key that protected the v1 copies. Upgrading protects only
       # the new copy, so when that key is guessable the copies already out
       # there still are. A strong key gets no notice: v1 under a random key is
-      # not guessable either.
-      def warn_upgraded(encrypted_file, old_key:)
-        warn "⬆️  Upgraded #{encrypted_file} from format v1 to v2 (scrypt key derivation). " \
+      # not guessable either. written is the payload just written; the KDF it
+      # names is read from its header, so the notice matches the file.
+      def warn_upgraded(encrypted_file, old_key:, written:)
+        warn "⬆️  Upgraded #{encrypted_file} from format v1 to v2 (#{kdf_name(written)} key derivation). " \
              'dotenvcrypt versions before 0.8.0 cannot read v2 files.'
         return unless Dotenvcrypt::Core::Encryptor.weak_key?(old_key)
 
         warn "⚠️  Older copies of #{encrypted_file} (Git history, forks, anywhere it was published) are " \
              "still v1 and open with the key that protected them, guessed at hash speed.\n" \
              '   If it was ever public, rotate the secrets inside it (API keys, passwords), not only the key.'
+      end
+
+      def kdf_name(encoded_data)
+        id = Dotenvcrypt::Core::Encryptor.kdf_id(encoded_data)
+        KDF_NAMES.fetch(id) { "KDF id #{id}" }
       end
 
       def fail_with(message)

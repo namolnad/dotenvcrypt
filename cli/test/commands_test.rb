@@ -624,6 +624,45 @@ class CommandsTest < Minitest::Test
     refute_match(HISTORY_NOTICE, err)
   end
 
+  def test_upgrade_notice_names_hkdf_for_a_keygen_key
+    marked = Dotenvcrypt::Core::Encryptor.generate_key
+    File.write(@encrypted_file, encrypt_v1(marked, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: marked, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.upgrade_file(@encrypted_file) }
+
+    assert_match(/Upgraded .* \(HKDF-SHA256 key derivation\)/, err)
+    refute_match(/scrypt/, err)
+  end
+
+  def test_upgrade_notice_names_scrypt_for_other_keys
+    File.write(@encrypted_file, encrypt_v1(STRONG_KEY, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { commands.upgrade_file(@encrypted_file) }
+
+    assert_match(/Upgraded .* \(scrypt key derivation\)/, err)
+  end
+
+  def test_edit_with_changes_upgrade_notice_names_hkdf_for_a_keygen_key
+    marked = Dotenvcrypt::Core::Encryptor.generate_key
+    File.write(@encrypted_file, encrypt_v1(marked, "A=1\n"))
+    commands = Dotenvcrypt::CLI::Commands.new(key: marked, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = with_editor(appending: "B=2") { capture_io { commands.edit_file(@encrypted_file) } }
+
+    assert_match(/Upgraded .* \(HKDF-SHA256 key derivation\)/, err)
+  end
+
+  def test_rekey_from_v1_notice_names_the_new_keys_kdf
+    File.write(@encrypted_file, encrypt_v1(STRONG_KEY, "A=1\n"))
+    strong = Dotenvcrypt::CLI::Commands.new(key: STRONG_KEY, scrypt_params: TEST_SCRYPT_PARAMS)
+
+    _out, err = capture_io { strong.rekey_file(@encrypted_file, Dotenvcrypt::Core::Encryptor.generate_key) }
+
+    assert_match(/Upgraded .* \(HKDF-SHA256 key derivation\)/, err)
+  end
+
   private
 
   def kdf_id_of(encrypted)

@@ -114,6 +114,22 @@ module Dotenvcrypt
         Integer(match[1], 10)
       end
 
+      # The KDF id stored in a v2 payload's header (KDF_SCRYPT or
+      # KDF_HKDF_SHA256), or nil for any other version. Reads the header
+      # without authenticating it, so use it to describe a file just written,
+      # not to trust one received.
+      def self.kdf_id(encoded_data)
+        text = encoded_data.to_s.strip
+        return nil unless format_version(text) == 2
+
+        data = text.delete_prefix(V2_PREFIX).unpack1('m0')
+        raise InvalidFormatError, 'Malformed v2 file: too short' if data.bytesize < V2_HEADER_SIZE
+
+        data.getbyte(0)
+      rescue ArgumentError
+        raise InvalidFormatError, 'File is not in valid base64 format'
+      end
+
       # scrypt_params sets the cost #encrypt writes into new files; decrypt
       # always uses the parameters stored in the file. Lower values exist for
       # tests and are not meant for real files.
